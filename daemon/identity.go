@@ -127,14 +127,19 @@ func createAndSaveIdentity(certPath, keyPath string) (*Identity, error) {
 	if notBefore.Year() > 2020 {
 		notBefore = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	}
+	notAfter := now.AddDate(10, 0, 0)
+	minNotAfter := time.Date(2036, 1, 1, 0, 0, 0, 0, time.UTC)
+	if notAfter.Before(minNotAfter) {
+		notAfter = minNotAfter
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName: "LocalSend MGU",
 		},
 		NotBefore:             notBefore,
-		NotAfter:              now.AddDate(10, 0, 0),
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,
 	}

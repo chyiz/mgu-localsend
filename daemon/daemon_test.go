@@ -4,7 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -470,6 +478,107 @@ func TestEndToEndTwoWayMTLSAndOnDemandBatteryLifecycle(t *testing.T) {
 	connB.call(t, IPCRequest{Op: "stop_sharing"})
 	if fwA.active || fwB.active {
 		t.Fatalf("expected firewalls disabled after stop_sharing")
+	}
+}
+
+func TestOutboundMTLSWithMismatchedAcceptableCAs(t *testing.T) {
+	// Reproduces LocalSend v2.2 (iOS/Rust): server mandates a client certificate AND advertises
+	// its own self-signed DN ("CN=LocalSend User") in CertificateRequest.AcceptableCAs.
+	// Without tls.Config.GetClientCertificate, Go omits the client cert and fails with
+	// "remote error: tls: certificate required".
+	dir := t.TempDir()
+	settings, err := LoadSettingsStore(dir)
+	if err != nil {
+		t.Fatalf("LoadSettingsStore: %v", err)
+	}
+	id, err := LoadOrCreateIdentity(filepath.Join(dir, "identity"))
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity: %v", err)
+	}
+	st, err := NewStorage(dir, filepath.Join(dir, "usb"), settings)
+	if err != nil {
+		t.Fatalf("NewStorage: %v", err)
+	}
+
+	// Build a foreign self-signed server cert with DN "CN=LocalSend User" and put it in ClientCAs.
+	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen server key: %v", err)
+	}
+	srvTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(42),
+		Subject:               pkix.Name{CommonName: "LocalSend User"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, srvTmpl, &srvKey.PublicKey, srvKey)
+	if err != nil {
+		t.Fatalf("create server cert: %v", err)
+	}
+	srvLeaf, _ := x509.ParseCertificate(srvDER)
+	caPool := x509.NewCertPool()
+	caPool.AddCert(srvLeaf)
+
+	mn := newMemNet()
+	rawLn := mn.Listen("127.0.0.1:54317")
+	tlsLn := tls.NewListener(rawLn, &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{srvDER}, PrivateKey: srvKey, Leaf: srvLeaf}},
+		ClientAuth:   tls.RequireAnyClientCert,
+		ClientCAs:    caPool, // Advertises CN=LocalSend User in AcceptableCAs!
+		MinVersion:   tls.VersionTLS13,
+	})
+	defer tlsLn.Close()
+
+	var gotClientFP string
+	var gotUpload []byte
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/localsend/v2/prepare-upload", func(w http.ResponseWriter, r *http.Request) {
+		gotClientFP = peerCertFingerprint(r)
+		var req LSPrepareUploadReq
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		tokens := map[string]string{}
+		for fid := range req.Files {
+			tokens[fid] = "tok_" + fid
+		}
+		writeJSON(w, http.StatusOK, LSPrepareUploadResp{SessionID: "sess1", Files: tokens})
+	})
+	mux.HandleFunc("/api/localsend/v2/upload", func(w http.ResponseWriter, r *http.Request) {
+		gotUpload, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer srv.Close()
+
+	proto := NewProtocolEngine(id, settings, st, ProtocolHooks{})
+	proto.httpClient.Transport.(*http.Transport).DialContext = mn.DialContext
+
+	filePath := filepath.Join(dir, "hello.txt")
+	want := []byte("hello from bmw mgu")
+	_ = os.WriteFile(filePath, want, 0o644)
+
+	tr, err := proto.SendFiles(context.Background(), PeerInfo{
+		ID:       "REMOTE_FP",
+		IP:       "127.0.0.1",
+		Port:     54317,
+		Protocol: "https",
+		Alias:    "Clean Lemon",
+	}, []SendSpec{{Path: filePath, FileName: "hello.txt", MimeType: "text/plain"}})
+	if err != nil {
+		t.Fatalf("SendFiles against mismatched AcceptableCAs server failed: %v (state=%+v)", err, tr)
+	}
+	if tr.State != "done" {
+		t.Fatalf("expected transfer state done, got %+v", tr)
+	}
+	if gotClientFP != id.Fingerprint {
+		t.Fatalf("server saw client fingerprint %q, want %q", gotClientFP, id.Fingerprint)
+	}
+	if !bytes.Equal(gotUpload, want) {
+		t.Fatalf("uploaded bytes mismatch: got %q want %q", gotUpload, want)
 	}
 }
 

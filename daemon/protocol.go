@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -119,8 +120,16 @@ type ProtocolEngine struct {
 
 // NewProtocolEngine creates the LocalSend v2.1/v2.2 engine with mTLS client support.
 func NewProtocolEngine(identity *Identity, settings *SettingsStore, storage *Storage, hooks ProtocolHooks) *ProtocolEngine {
+	clientCert := identity.TLSCert
 	tlsCfg := &tls.Config{
-		Certificates:       []tls.Certificate{identity.TLSCert},
+		Certificates: []tls.Certificate{clientCert},
+		// LocalSend v2.2 servers (e.g. iOS/Rust) advertise their own self-signed DN in
+		// CertificateRequest.AcceptableCAs. Without GetClientCertificate, Go's crypto/tls
+		// filters Certificates by matching AcceptableCAs and silently sends no client cert,
+		// causing "remote error: tls: certificate required". Always present our cert here.
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return &clientCert, nil
+		},
 		InsecureSkipVerify: true, // LocalSend pins/trusts by self-signed cert SHA-256 fingerprint
 		MinVersion:         tls.VersionTLS12,
 	}
@@ -828,6 +837,7 @@ func (p *ProtocolEngine) SendFiles(parentCtx context.Context, peer PeerInfo, spe
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
+		log.Printf("send prepare-upload to %s (%s) failed: %v", peer.Alias, baseURL, err)
 		state := "error"
 		if errors.Is(ctx.Err(), context.Canceled) {
 			state = "cancelled"
@@ -885,6 +895,7 @@ func (p *ProtocolEngine) SendFiles(parentCtx context.Context, peer PeerInfo, spe
 			p.mu.Unlock()
 			p.notifyState()
 		}); err != nil {
+			log.Printf("send upload %q to %s (%s) failed: %v", fm.FileName, peer.Alias, baseURL, err)
 			// Best-effort remote cancel on abort/failure.
 			go p.sendCancel(baseURL, prepResp.SessionID)
 			state := "error"
