@@ -1,0 +1,150 @@
+{
+  "id": "localsend",
+  "title": "LocalSend",
+  "description": "Two-way wireless file sharing between your phone or laptop and BMW iDrive over car Wi-Fi",
+  "version": "0.1.0",
+  "startType": "manually",
+  "license": "GPL-3.0-only",
+  "vendor": "chyiz",
+  "bundleNotices": [
+    "LocalSend for BMW iDrive - GNU General Public License v3.0 (GPL-3.0, see LICENSE).",
+    "Copyright (c) 2026 chyiz (https://github.com/chyiz)",
+    "",
+    "Bundled runtime dependencies retain their upstream licenses:",
+    "- kit/*: MIT License (cauliflowermossgrape/idrive7-apps)"
+  ],
+  "repoTitle": "GitHub Repository",
+  "repoLink": "github.com/chyiz/mgu-localsend",
+  "loggingId": "OA7L",
+  "iconGlyph": "LS",
+  "mguHmi": ["ID7"],
+  "requires": {
+    "mgu-localsend": "0.1.0"
+  },
+  "signals": {
+    "de.bmw.infrastructure.VehicleCondition": {
+      "_optional": "Stop active sharing immediately when the car turns off",
+      "VehicleCondition": "s"
+    }
+  },
+  "screens": [
+    {
+      "name": "MAIN",
+      "kind": "menu",
+      "title": "LocalSend",
+      "settings": false,
+      "repoLink": false,
+      "items": [
+        ["tworow", "ROW_STATUS", "LocalSend"],
+        ["tworow", "BTN_TOGGLE", "Start Sharing"],
+        ["tworow", "BTN_INCOMING", "Incoming Transfer"],
+        ["button", "BTN_CANCEL_TR", "Cancel Transfer"],
+        ["tworow", "TAB_SEND", "Send Files"],
+        ["tworow", "TAB_INBOX", "Received Files"],
+        ["button", "BTN_REFRESH", "Refresh Nearby Devices"],
+        ["tworow", "TAB_SETTINGS", "Settings"]
+      ]
+    },
+    {
+      "name": "INCOMING",
+      "kind": "menu",
+      "title": "Incoming Transfer",
+      "settings": false,
+      "repoLink": false,
+      "items": [
+        ["tworow", "INC_SUMMARY", "Incoming Transfer"],
+        ["tworow", "BTN_ACCEPT", "Accept Transfer"],
+        ["tworow", "BTN_DECLINE", "Decline"]
+      ]
+    },
+    {
+      "name": "SEND",
+      "kind": "menu",
+      "title": "Send Files",
+      "settings": false,
+      "repoLink": false,
+      "items": [
+        ["tworow", "SEND_INFO", "Ready to Send"],
+        ["button", "SEND_UP", "Back"],
+        ["tworow", "SEND_SLOT_0", ""],
+        ["tworow", "SEND_SLOT_1", ""],
+        ["tworow", "SEND_SLOT_2", ""],
+        ["tworow", "SEND_SLOT_3", ""],
+        ["tworow", "SEND_SLOT_4", ""],
+        ["tworow", "SEND_SLOT_5", ""],
+        ["tworow", "SEND_SLOT_6", ""],
+        ["tworow", "SEND_SLOT_7", ""],
+        ["button", "SEND_PREV", "Previous Page"],
+        ["button", "SEND_NEXT", "Next Page"]
+      ]
+    },
+    {
+      "name": "PEERS",
+      "kind": "menu",
+      "title": "Choose a Device",
+      "settings": false,
+      "repoLink": false,
+      "items": [
+        ["tworow", "PEER_INFO", "Choose a Device"],
+        ["tworow", "PEER_SLOT_0", ""],
+        ["tworow", "PEER_SLOT_1", ""],
+        ["tworow", "PEER_SLOT_2", ""],
+        ["tworow", "PEER_SLOT_3", ""],
+        ["tworow", "PEER_SLOT_4", ""],
+        ["tworow", "PEER_SLOT_5", ""],
+        ["button", "BTN_PEER_REFRESH", "Search Again"],
+        ["button", "BTN_PEER_CANCEL", "Cancel Transfer"]
+      ]
+    },
+    {
+      "name": "INBOX",
+      "kind": "menu",
+      "title": "Received Files",
+      "settings": false,
+      "repoLink": false,
+      "items": [
+        ["tworow", "INBOX_INFO", "Received Files"],
+        ["tworow", "INBOX_SLOT_0", ""],
+        ["tworow", "INBOX_SLOT_1", ""],
+        ["tworow", "INBOX_SLOT_2", ""],
+        ["tworow", "INBOX_SLOT_3", ""],
+        ["tworow", "INBOX_SLOT_4", ""],
+        ["tworow", "INBOX_SLOT_5", ""],
+        ["tworow", "INBOX_SLOT_6", ""],
+        ["tworow", "INBOX_SLOT_7", ""],
+        ["button", "INBOX_PREV", "Previous Page"],
+        ["button", "INBOX_NEXT", "Next Page"],
+        ["button", "BTN_CLEAR_INBOX", "Clear All Received Files"]
+      ]
+    },
+    {
+      "name": "FILE_ACTION",
+      "kind": "menu",
+      "title": "File Actions",
+      "settings": false,
+      "repoLink": false,
+      "items": [
+        ["tworow", "ACT_INFO", "File"],
+        ["tworow", "ACT_STATUS", ""],
+        ["tworow", "BTN_COPY_USB", "Copy to USB Drive"],
+        ["tworow", "BTN_FORWARD", "Send to Another Device"],
+        ["tworow", "BTN_DELETE_FILE", "Delete File"]
+      ]
+    },
+    {
+      "name": "SETTINGS",
+      "kind": "menu",
+      "title": "Settings",
+      "settings": false,
+      "repoLink": true,
+      "items": [
+        ["tworow", "SET_NAME", "Device Name"],
+        ["tworow", "SET_TIMER", "Auto-Off Timer"],
+        ["tworow", "SET_APPROVAL", "Incoming Transfers"],
+        ["tworow", "SET_TRUSTED", "Trusted Devices"],
+        ["tworow", "SET_STORAGE", "Storage Used"]
+      ]
+    }
+  ],
+  "settings": []
+}
