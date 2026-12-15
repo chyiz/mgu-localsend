@@ -40,7 +40,8 @@ mgu.run({
         var ctrl = new LocalSendUIController({
             ui: ui,
             client: client,
-            log: log
+            log: log,
+            version: (ctx.spec && ctx.spec.version) || '0.2.0'
         });
 
         ctrl.init();

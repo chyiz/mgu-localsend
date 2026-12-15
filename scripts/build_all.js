@@ -20,7 +20,7 @@ fs.copyFileSync(clientSrc, clientDst);
 cp.execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'pack_tool.js')], { cwd: ROOT, stdio: 'inherit' });
 
 // 2. Build iDrive 7 OAP app package (omitting non-redistributable oap-sdk).
-var buildPy = path.join(ROOT, 'vendor', 'cauliflowermossgrape-idrive7-apps', 'kit', 'tools', 'build.py');
+var buildPy = path.join(ROOT, 'scripts', 'build_app.py');
 cp.execFileSync('python3', [buildPy, '--omit-sdk', 'localsend'], { cwd: ROOT, stdio: 'inherit' });
 
 console.log('Build complete: dist/mgu-localsend@*.tgz and dist/localsend@*.tgz ready.');

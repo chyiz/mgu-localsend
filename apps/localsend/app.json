@@ -1,17 +1,19 @@
 {
   "id": "localsend",
-  "title": "LocalSend",
-  "description": "Two-way wireless file sharing between your phone or laptop and BMW iDrive over car Wi-Fi",
+  "title": "MGU LocalSend",
+  "description": "Unofficial LocalSend-compatible two-way wireless file sharing between your phone or laptop and BMW iDrive over car Wi-Fi",
   "version": "0.1.0",
   "startType": "manually",
   "license": "GPL-3.0-only",
   "vendor": "chyiz",
   "bundleNotices": [
-    "LocalSend for BMW iDrive - GNU General Public License v3.0 (GPL-3.0, see LICENSE).",
+    "MGU LocalSend - Unofficial LocalSend-compatible client for BMW iDrive (GPL-3.0, see LICENSE).",
     "Copyright (c) 2026 chyiz (https://github.com/chyiz)",
     "",
-    "Bundled runtime dependencies retain their upstream licenses:",
-    "- kit/*: MIT License (cauliflowermossgrape/idrive7-apps)"
+    "Bundled & linked open-source dependencies retain their upstream licenses:",
+    "- localgo (bethropolis/localgo): MIT License",
+    "- kit/* (cauliflowermossgrape/idrive7-apps): MIT License",
+    "- LocalSend Protocol Specification (localsend/protocol): Apache-2.0 License"
   ],
   "repoTitle": "GitHub Repository",
   "repoLink": "github.com/chyiz/mgu-localsend",
@@ -30,80 +32,82 @@
   "screens": [
     {
       "name": "MAIN",
-      "kind": "menu",
-      "title": "LocalSend",
-      "settings": false,
-      "repoLink": false,
+      "kind": "player",
+      "widget": "LT_State_Wide_Player",
+      "toolbar": "MAIN_TOOLBAR",
+      "title": "MGU LocalSend",
       "items": [
-        ["tworow", "ROW_STATUS", "LocalSend"],
-        ["tworow", "BTN_TOGGLE", "Start Sharing"],
-        ["tworow", "BTN_INCOMING", "Incoming Transfer"],
-        ["button", "BTN_CANCEL_TR", "Cancel Transfer"],
-        ["tworow", "TAB_SEND", "Send Files"],
-        ["tworow", "TAB_INBOX", "Received Files"],
-        ["button", "BTN_REFRESH", "Refresh Nearby Devices"],
-        ["tworow", "TAB_SETTINGS", "Settings"]
+        ["header", "RCV_HDR", "Receive"],
+        ["text", "RCV_STATUS", "Offline"],
+        ["text3", "RCV_HINT", "Turn on receiving to accept files over car Wi-Fi."],
+        ["tworow", "BTN_TOGGLE_RCV", "Start Receiving"],
+        ["tworow", "BTN_OPEN_INCOMING", "Incoming Transfer", {"2": 0}],
+        ["button", "BTN_CANCEL_RCV", "Cancel Transfer", {"2": 0}],
+        ["tworow", "BTN_RECEIVED_FILES", "Received Files"],
+
+        ["header", "SND_SEL_HDR", "Selection", {"2": 0}],
+        ["text", "SND_SELECTED", "", {"2": 0}],
+        ["tworow", "BTN_PICK_APP", "Select from App Files", {"2": 0}],
+        ["tworow", "BTN_PICK_USB", "Select from USB Drive", {"2": 0}],
+        ["tworow", "BTN_PICK_RCV", "Select from Received Files", {"2": 0}],
+        ["separator", "SND_SEP", "", {"2": 0}],
+        ["header", "SND_DEV_HDR", "Nearby Devices", {"2": 0}],
+        ["text", "SND_TR_STATUS", "", {"2": 0}],
+        ["button", "BTN_SND_CANCEL", "Cancel Transfer", {"2": 0}],
+        ["text", "SND_PEER_EMPTY", "Searching for nearby devices...", {"2": 0}],
+        ["tworow", "SND_PEER_0", "", {"2": 0}],
+        ["tworow", "SND_PEER_1", "", {"2": 0}],
+        ["tworow", "SND_PEER_2", "", {"2": 0}],
+        ["tworow", "SND_PEER_3", "", {"2": 0}],
+        ["tworow", "SND_PEER_4", "", {"2": 0}],
+        ["button", "BTN_SND_REFRESH", "Refresh Nearby Devices", {"2": 0}],
+
+        ["header", "SET_HDR", "Settings", {"2": 0}],
+        ["tworow", "SET_NAME", "Car Name", {"2": 0}],
+        ["tworow", "SET_TIMER", "Auto-Off Timer", {"2": 0}],
+        ["tworow", "SET_AUTO_ACCEPT", "Auto-Accept Trusted Devices", {"2": 0}],
+        ["tworow", "SET_TRUSTED", "Trusted Devices", {"2": 0}],
+        ["tworow", "SET_STORAGE", "Saved Files Storage", {"2": 0}],
+        ["tworow", "SET_ABOUT", "About", {"2": 0}]
       ]
     },
     {
-      "name": "INCOMING",
-      "kind": "menu",
-      "title": "Incoming Transfer",
-      "settings": false,
-      "repoLink": false,
-      "items": [
-        ["tworow", "INC_SUMMARY", "Incoming Transfer"],
-        ["tworow", "BTN_ACCEPT", "Accept Transfer"],
-        ["tworow", "BTN_DECLINE", "Decline"]
+      "name": "MAIN_TOOLBAR",
+      "kind": "toolBar",
+      "parentState": "MAIN",
+      "toolbarItems": [
+        { "name": "TB_RECEIVE", "type": "toolBarCheckBox", "label": "Receive", "icon": "tab_receive.png" },
+        { "name": "TB_SEND", "type": "toolBarCheckBox", "label": "Send", "icon": "tab_send.png" },
+        { "name": "TB_SETTINGS", "type": "toolBarCheckBox", "label": "Settings", "icon": "tab_settings.png" }
       ]
     },
     {
-      "name": "SEND",
-      "kind": "menu",
-      "title": "Send Files",
-      "settings": false,
-      "repoLink": false,
+      "name": "INCOMING_POPUP",
+      "kind": "popUp",
+      "widget": "LT_State_PopupSmall",
       "items": [
-        ["tworow", "SEND_INFO", "Ready to Send"],
-        ["button", "SEND_UP", "Back"],
-        ["tworow", "SEND_SLOT_0", ""],
-        ["tworow", "SEND_SLOT_1", ""],
-        ["tworow", "SEND_SLOT_2", ""],
-        ["tworow", "SEND_SLOT_3", ""],
-        ["tworow", "SEND_SLOT_4", ""],
-        ["tworow", "SEND_SLOT_5", ""],
-        ["tworow", "SEND_SLOT_6", ""],
-        ["tworow", "SEND_SLOT_7", ""],
-        ["button", "SEND_PREV", "Previous Page"],
-        ["button", "SEND_NEXT", "Next Page"]
+        ["text", "POP_TITLE", "Incoming Transfer"],
+        ["text3", "POP_BODY", ""],
+        ["popupbutton", "BTN_POP_ACCEPT", "Accept Transfer"],
+        ["popupbutton", "BTN_POP_DECLINE", "Decline"]
       ]
     },
     {
-      "name": "PEERS",
-      "kind": "menu",
-      "title": "Choose a Device",
-      "settings": false,
-      "repoLink": false,
+      "name": "TOAST_OVERLAY",
+      "kind": "overlay",
+      "widget": "LT_State_Overlay",
+      "timeout": 3500,
       "items": [
-        ["tworow", "PEER_INFO", "Choose a Device"],
-        ["tworow", "PEER_SLOT_0", ""],
-        ["tworow", "PEER_SLOT_1", ""],
-        ["tworow", "PEER_SLOT_2", ""],
-        ["tworow", "PEER_SLOT_3", ""],
-        ["tworow", "PEER_SLOT_4", ""],
-        ["tworow", "PEER_SLOT_5", ""],
-        ["button", "BTN_PEER_REFRESH", "Search Again"],
-        ["button", "BTN_PEER_CANCEL", "Cancel Transfer"]
+        ["overlaytext", "TOAST_TEXT", ""]
       ]
     },
     {
-      "name": "INBOX",
+      "name": "RECEIVED_FILES",
       "kind": "menu",
       "title": "Received Files",
-      "settings": false,
-      "repoLink": false,
+      "parentState": "MAIN",
       "items": [
-        ["tworow", "INBOX_INFO", "Received Files"],
+        ["text", "INBOX_HDR", "Received Files"],
         ["tworow", "INBOX_SLOT_0", ""],
         ["tworow", "INBOX_SLOT_1", ""],
         ["tworow", "INBOX_SLOT_2", ""],
@@ -118,31 +122,88 @@
       ]
     },
     {
-      "name": "FILE_ACTION",
+      "name": "FILE_DETAILS",
       "kind": "menu",
-      "title": "File Actions",
-      "settings": false,
-      "repoLink": false,
+      "title": "File Details",
+      "parentState": "RECEIVED_FILES",
       "items": [
-        ["tworow", "ACT_INFO", "File"],
-        ["tworow", "ACT_STATUS", ""],
-        ["tworow", "BTN_COPY_USB", "Copy to USB Drive"],
-        ["tworow", "BTN_FORWARD", "Send to Another Device"],
-        ["tworow", "BTN_DELETE_FILE", "Delete File"]
+        ["header", "DET_NAME", "File Details"],
+        ["text3", "DET_META", ""],
+        ["text", "DET_STATUS", "", {"2": 0}],
+        ["tworow", "BTN_DET_USB", "Copy to USB Drive"],
+        ["tworow", "BTN_DET_SEND", "Send to Device"],
+        ["tworow", "BTN_DET_DELETE", "Delete File"]
       ]
     },
     {
-      "name": "SETTINGS",
+      "name": "PICK_APP_FILES",
       "kind": "menu",
-      "title": "Settings",
-      "settings": false,
-      "repoLink": true,
+      "title": "Select App File",
+      "parentState": "MAIN",
       "items": [
-        ["tworow", "SET_NAME", "Device Name"],
-        ["tworow", "SET_TIMER", "Auto-Off Timer"],
-        ["tworow", "SET_APPROVAL", "Incoming Transfers"],
-        ["tworow", "SET_TRUSTED", "Trusted Devices"],
-        ["tworow", "SET_STORAGE", "Storage Used"]
+        ["text", "PAPP_HDR", "App Files Ready to Send"],
+        ["tworow", "PAPP_SLOT_0", ""],
+        ["tworow", "PAPP_SLOT_1", ""],
+        ["tworow", "PAPP_SLOT_2", ""],
+        ["tworow", "PAPP_SLOT_3", ""],
+        ["tworow", "PAPP_SLOT_4", ""],
+        ["tworow", "PAPP_SLOT_5", ""],
+        ["tworow", "PAPP_SLOT_6", ""],
+        ["tworow", "PAPP_SLOT_7", ""],
+        ["button", "PAPP_PREV", "Previous Page"],
+        ["button", "PAPP_NEXT", "Next Page"]
+      ]
+    },
+    {
+      "name": "PICK_USB_FILES",
+      "kind": "menu",
+      "title": "Select USB File",
+      "parentState": "MAIN",
+      "items": [
+        ["text", "PUSB_HDR", "USB Drive"],
+        ["button", "PUSB_UP", "Up One Folder"],
+        ["tworow", "PUSB_SLOT_0", ""],
+        ["tworow", "PUSB_SLOT_1", ""],
+        ["tworow", "PUSB_SLOT_2", ""],
+        ["tworow", "PUSB_SLOT_3", ""],
+        ["tworow", "PUSB_SLOT_4", ""],
+        ["tworow", "PUSB_SLOT_5", ""],
+        ["tworow", "PUSB_SLOT_6", ""],
+        ["tworow", "PUSB_SLOT_7", ""],
+        ["button", "PUSB_PREV", "Previous Page"],
+        ["button", "PUSB_NEXT", "Next Page"]
+      ]
+    },
+    {
+      "name": "TRUSTED_DEVICES",
+      "kind": "menu",
+      "title": "Trusted Devices",
+      "parentState": "MAIN",
+      "items": [
+        ["text", "TR_HDR", "Trusted Devices"],
+        ["tworow", "TR_SLOT_0", ""],
+        ["tworow", "TR_SLOT_1", ""],
+        ["tworow", "TR_SLOT_2", ""],
+        ["tworow", "TR_SLOT_3", ""],
+        ["tworow", "TR_SLOT_4", ""],
+        ["tworow", "TR_SLOT_5", ""]
+      ]
+    },
+    {
+      "name": "ABOUT",
+      "kind": "menu",
+      "title": "About",
+      "parentState": "MAIN",
+      "items": [
+        ["header", "ABT_HDR", "MGU LocalSend"],
+        ["text", "ABT_VERSION", "App Version: 0.1.0"],
+        ["text", "ABT_PROTOCOL", "LocalSend Protocol: v2.2"],
+        ["text3", "ABT_NOTICE", "Unofficial open-source LocalSend client for BMW iDrive. Not affiliated with or endorsed by LocalSend."],
+        ["header", "ABT_CREDITS_HDR", "Open-Source Credits"],
+        ["text3", "ABT_CRED_LOCALGO", "localgo (bethropolis/localgo) - MIT License. LocalSend protocol, discovery, and transfer library."],
+        ["text3", "ABT_CRED_KIT", "idrive7-apps kit (cauliflowermossgrape/idrive7-apps) - MIT License. BMW iDrive 7 app runtime and tools."],
+        ["text3", "ABT_CRED_PROTO", "LocalSend Protocol Specification (localsend/protocol) - Apache-2.0 License."],
+        ["text", "ABT_REPO", "Source: github.com/chyiz/mgu-localsend (GPL-3.0)"]
       ]
     }
   ],
