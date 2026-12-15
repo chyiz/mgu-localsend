@@ -99,9 +99,12 @@ function main() {
         var outName = comp.id + '@' + comp.version + '.tgz';
         var outPath = path.join(opts.outDir, outName);
 
-        // COPYFILE_DISABLE avoids macOS ._* AppleDouble extended attribute entries in tarballs.
+        // Strip macOS xattrs/AppleDouble metadata so BMW MGU's tar extracts cleanly without errors.
         var tarEnv = Object.assign({}, process.env, { COPYFILE_DISABLE: '1' });
-        cp.execFileSync('tar', ['czf', outPath, '-C', stage, 'component.json', 'files', 'units'], {
+        var tarArgs = process.platform === 'darwin'
+            ? ['--no-xattrs', '--no-mac-metadata', '-czf', outPath, '-C', stage, 'component.json', 'files', 'units']
+            : ['-czf', outPath, '-C', stage, 'component.json', 'files', 'units'];
+        cp.execFileSync('tar', tarArgs, {
             env: tarEnv,
             stdio: 'inherit'
         });
