@@ -64,6 +64,7 @@ type ipcClient struct {
 // DaemonState is the full state snapshot pushed to connected OAP apps.
 type DaemonState struct {
 	Version           string           `json:"version"`
+	ProtocolVersion   string           `json:"protocolVersion"`
 	Alias             string           `json:"alias"`
 	Fingerprint       string           `json:"fingerprint"`
 	Active            bool             `json:"active"`
@@ -161,7 +162,7 @@ func NewDaemon(iface string, port int, idleExitDur time.Duration, identity *Iden
 		},
 	})
 
-	d.discovery = NewDiscovery(iface, port, identity, settings, d.proto.HTTPClient(), func() {
+	d.discovery = NewDiscovery(iface, port, identity, settings, func() {
 		d.BroadcastState()
 	})
 	d.proto.AttachDiscovery(d.discovery)
@@ -243,6 +244,7 @@ func (d *Daemon) Snapshot() DaemonState {
 
 	return DaemonState{
 		Version:           DaemonVersion,
+		ProtocolVersion:   LocalSendProtocolVer,
 		Alias:             cfg.Alias,
 		Fingerprint:       d.identity.Fingerprint,
 		Active:            active,
@@ -566,17 +568,21 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		return d.handleSend(c, req.PeerID, []SendSpec{{Path: fullPath, FileName: filepath.Base(fullPath)}})
 
 	case "set_settings":
-		if _, err := d.settings.Update(req.Alias, req.AutoOffSec, req.AutoAccept); err != nil {
+		updated, err := d.settings.Update(req.Alias, req.AutoOffSec, req.AutoAccept)
+		if err != nil {
 			return IPCResponse{OK: false, Error: err.Error()}
 		}
+		d.proto.UpdateAlias(updated.Alias)
 		d.BroadcastState()
 		st := d.Snapshot()
 		return IPCResponse{OK: true, State: &st}
 
 	case "new_random_name":
-		if _, err := d.settings.RegenerateAlias(); err != nil {
+		updated, err := d.settings.RegenerateAlias()
+		if err != nil {
 			return IPCResponse{OK: false, Error: err.Error()}
 		}
+		d.proto.UpdateAlias(updated.Alias)
 		d.mu.Lock()
 		active := d.sharingActive
 		d.mu.Unlock()

@@ -1,18 +1,25 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
 	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	lgconfig "github.com/bethropolis/localgo/pkg/config"
+	lgdisc "github.com/bethropolis/localgo/pkg/discovery"
+	lglogging "github.com/bethropolis/localgo/pkg/logging"
+	lgmodel "github.com/bethropolis/localgo/pkg/model"
+)
+
+const (
+	LocalSendMulticastIP = "224.0.0.167"
+	LocalSendDefaultPort = 53317
+	LocalSendProtocolVer = lgconfig.ProtocolVersion
 )
 
 // PeerInfo describes a discovered LocalSend peer on the car Wi-Fi network.
@@ -31,20 +38,8 @@ type PeerInfo struct {
 	LastSeen    int64  `json:"lastSeen"`
 }
 
-// AnnouncePayload is the LocalSend v2.1/v2.2 UDP multicast & /register JSON message.
-type AnnouncePayload struct {
-	Alias       string `json:"alias"`
-	Version     string `json:"version"`
-	DeviceModel string `json:"deviceModel,omitempty"`
-	DeviceType  string `json:"deviceType,omitempty"`
-	Fingerprint string `json:"fingerprint"`
-	Port        int    `json:"port"`
-	Protocol    string `json:"protocol"`
-	Download    bool   `json:"download"`
-	Announce    bool   `json:"announce,omitempty"`
-}
-
-// Discovery manages on-demand LocalSend peer discovery (UDP multicast + ARP unicast fallback).
+// Discovery manages on-demand LocalSend peer discovery using localgo's multicast
+// and HTTP discovery engines plus BMW MGU /proc/net/arp neighbor probing.
 // It ONLY runs while an active sharing session is open.
 type Discovery struct {
 	mu           sync.RWMutex
@@ -53,48 +48,74 @@ type Discovery struct {
 	port         int
 	identity     *Identity
 	settings     *SettingsStore
-	httpClient   *http.Client
 	arpFile      string
 	onPeerChange func()
+	dialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
 
-	udpConn *net.UDPConn
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
-	running bool
-	peers   map[string]PeerInfo
+	multicast *lgdisc.MulticastDiscovery
+	httpDisc  *lgdisc.HTTPDiscovery
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	running   bool
+	peers     map[string]PeerInfo
 }
 
 // NewDiscovery creates a discovery controller (starts stopped until Start() is called).
-func NewDiscovery(iface string, port int, identity *Identity, settings *SettingsStore, httpClient *http.Client, onPeerChange func()) *Discovery {
+func NewDiscovery(iface string, port int, identity *Identity, settings *SettingsStore, onPeerChange func()) *Discovery {
+	if fn, err := identity.SecurityContext().ClientCertificateFunc(); err == nil {
+		lgdisc.SetClientCertificate(fn)
+	}
 	return &Discovery{
 		iface:        iface,
 		port:         port,
 		identity:     identity,
 		settings:     settings,
-		httpClient:   httpClient,
 		arpFile:      "/proc/net/arp",
 		onPeerChange: onPeerChange,
 		peers:        map[string]PeerInfo{},
 	}
 }
 
-// LocalInfo builds our own LocalSend announcement / register payload.
-func (d *Discovery) LocalInfo(announce bool) AnnouncePayload {
+// SetDialContext overrides the outbound dialer used for HTTP /register discovery (used in tests).
+func (d *Discovery) SetDialContext(fn func(ctx context.Context, network, addr string) (net.Conn, error)) {
+	d.mu.Lock()
+	d.dialContext = fn
+	d.mu.Unlock()
+}
+
+func (d *Discovery) buildMulticastDto(announce bool) lgmodel.MulticastDto {
 	cfg := d.settings.Snapshot()
-	return AnnouncePayload{
+	modelName := "BMW iDrive"
+	return lgmodel.MulticastDto{
 		Alias:       cfg.Alias,
-		Version:     "2.1",
-		DeviceModel: "BMW iDrive",
-		DeviceType:  "headless",
-		Fingerprint: d.identity.Fingerprint,
+		Version:     LocalSendProtocolVer,
+		DeviceModel: &modelName,
+		DeviceType:  lgmodel.DeviceTypeHeadless,
+		Fingerprint: strings.ToLower(d.identity.Fingerprint),
 		Port:        d.port,
-		Protocol:    "https",
+		Protocol:    lgmodel.ProtocolTypeHTTPS,
 		Download:    false,
 		Announce:    announce,
 	}
 }
 
-// Start opens UDP multicast on localIP and begins listening + initial announce + ARP probe.
+func (d *Discovery) buildRegisterDto() lgmodel.RegisterDto {
+	cfg := d.settings.Snapshot()
+	modelName := "BMW iDrive"
+	return lgmodel.RegisterDto{
+		Alias:       cfg.Alias,
+		Version:     LocalSendProtocolVer,
+		DeviceModel: &modelName,
+		DeviceType:  lgmodel.DeviceTypeHeadless,
+		Fingerprint: strings.ToLower(d.identity.Fingerprint),
+		Port:        d.port,
+		Protocol:    lgmodel.ProtocolTypeHTTPS,
+		Download:    false,
+	}
+}
+
+// Start opens localgo UDP multicast (pinned to wlan_bridge via IP_MULTICAST_IF)
+// and begins initial announcement + /proc/net/arp neighbor probing.
 func (d *Discovery) Start(localIP net.IP) error {
 	d.mu.Lock()
 	if d.running {
@@ -103,35 +124,51 @@ func (d *Discovery) Start(localIP net.IP) error {
 	}
 	d.localIP = localIP
 	d.peers = map[string]PeerInfo{}
-	d.stopCh = make(chan struct{})
 
-	grp := net.ParseIP(LocalSendMulticastIP)
-	conn, err := listenMulticastUDP(localIP, grp, d.port)
-	if err != nil {
-		// Multicast might fail in restricted test sandboxes; continue with HTTP/ARP fallback.
-		d.udpConn = nil
-	} else {
-		d.udpConn = conn
+	if fn, err := d.identity.SecurityContext().ClientCertificateFunc(); err == nil {
+		lgdisc.SetClientCertificate(fn)
 	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	d.cancel = cancel
+
+	logger := lglogging.NewQuiet()
+	httpCfg := &lgdisc.HTTPDiscoveryConfig{
+		RequestTimeout: 2500 * time.Millisecond,
+		DialContext:    d.dialContext,
+	}
+	httpDisc := lgdisc.NewHTTPDiscovery(httpCfg, d.buildRegisterDto(), nil, logger)
+	d.httpDisc = httpDisc
+
+	mcCfg := lgdisc.DefaultMulticastConfig()
+	mcCfg.Port = d.port
+	mcCfg.MulticastAddr = fmt.Sprintf("%s:%d", LocalSendMulticastIP, d.port)
+	if d.iface != "" && net.ParseIP(d.iface) == nil {
+		mcCfg.InterfaceName = d.iface
+	}
+	mc := lgdisc.NewMulticastDiscovery(mcCfg, d.buildMulticastDto(false), logger)
+	mc.SetHTTPDiscoverer(httpDisc)
+	mc.AddDeviceHandler(func(dev *lgmodel.Device) {
+		d.RecordDevice(dev)
+	})
+	if err := mc.StartListening(ctx); err != nil {
+		// Multicast may be unavailable in restricted sandboxes; continue with HTTP/ARP discovery.
+		d.multicast = nil
+	} else {
+		d.multicast = mc
+	}
+
 	d.running = true
-	stopCh := d.stopCh
 	d.mu.Unlock()
 
-	if conn != nil {
-		d.wg.Add(1)
-		go d.readLoop(conn, stopCh)
-	}
-
-	// Periodic sparse re-announce (every 20s) + stale peer pruning ONLY while session is active.
 	d.wg.Add(1)
-	go d.keepAliveLoop(stopCh)
+	go d.keepAliveLoop(ctx)
 
-	// Immediate discovery burst on session start.
 	go d.TriggerRefresh()
 	return nil
 }
 
-// Stop closes UDP multicast, stops background goroutines, and clears ephemeral peer list.
+// Stop closes localgo multicast sockets, stops background goroutines, and clears ephemeral peers.
 func (d *Discovery) Stop() {
 	d.mu.Lock()
 	if !d.running {
@@ -139,81 +176,146 @@ func (d *Discovery) Stop() {
 		return
 	}
 	d.running = false
-	close(d.stopCh)
-	conn := d.udpConn
-	d.udpConn = nil
+	cancel := d.cancel
+	mc := d.multicast
+	d.cancel = nil
+	d.multicast = nil
+	d.httpDisc = nil
 	d.peers = map[string]PeerInfo{}
 	d.mu.Unlock()
 
-	if conn != nil {
-		_ = conn.Close()
+	if cancel != nil {
+		cancel()
+	}
+	if mc != nil {
+		mc.Stop()
 	}
 	d.wg.Wait()
 }
 
-// TriggerRefresh broadcasts one UDP multicast announce AND probes active ARP neighbors on wlan_bridge.
+// TriggerRefresh updates our alias DTO, broadcasts a multicast announcement,
+// and probes active /proc/net/arp neighbors on wlan_bridge via HTTP /register.
 func (d *Discovery) TriggerRefresh() {
 	d.mu.RLock()
 	running := d.running
-	conn := d.udpConn
+	mc := d.multicast
+	httpDisc := d.httpDisc
 	iface := d.iface
 	localIP := d.localIP
+	port := d.port
 	d.mu.RUnlock()
 	if !running {
 		return
 	}
 
-	if conn != nil {
-		d.sendMulticast(conn, true)
+	if mc != nil {
+		mc.SetDto(d.buildMulticastDto(false))
+		_ = mc.SendDiscoveryAnnouncement()
 	}
 
 	// Unicast fallback: probe live ARP neighbors on wlan_bridge (e.g. CarPlay iPhone 172.16.222.105).
-	neighbors := readARPNeighbors(d.arpFile, iface)
-	localStr := ""
-	if localIP != nil {
-		localStr = localIP.String()
-	}
-	for _, ip := range neighbors {
-		if ip == localStr {
-			continue
+	if httpDisc != nil {
+		neighbors := readARPNeighbors(d.arpFile, iface)
+		localStr := ""
+		if localIP != nil {
+			localStr = localIP.String()
 		}
-		go d.probeUnicastPeer(ip, d.port)
+		for _, ipStr := range neighbors {
+			if ipStr == localStr {
+				continue
+			}
+			go d.probeUnicastPeer(ipStr, port)
+		}
 	}
 }
 
-// RecordPeer adds or updates a peer learned via UDP multicast or HTTP /register.
-func (d *Discovery) RecordPeer(ip string, msg AnnouncePayload) (PeerInfo, bool) {
-	fp := strings.ToUpper(strings.TrimSpace(msg.Fingerprint))
+func (d *Discovery) probeUnicastPeer(ipStr string, port int) {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return
+	}
+	d.mu.RLock()
+	httpDisc := d.httpDisc
+	d.mu.RUnlock()
+	if httpDisc == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	if dev, err := httpDisc.FetchDeviceInfo(ctx, ip, port); err == nil && dev != nil {
+		d.RecordDevice(dev)
+	}
+}
+
+// ProbePeer proactively queries one peer IP:port via HTTP /register (useful for tests & manual probes).
+func (d *Discovery) ProbePeer(proto, ipStr string, port int) error {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return fmt.Errorf("invalid ip %q", ipStr)
+	}
+	d.mu.RLock()
+	httpDisc := d.httpDisc
+	d.mu.RUnlock()
+	if httpDisc == nil {
+		return fmt.Errorf("discovery not active")
+	}
+	// Refresh our DTO in case alias changed.
+	httpCfg := &lgdisc.HTTPDiscoveryConfig{
+		RequestTimeout: 2500 * time.Millisecond,
+		DialContext:    d.dialContext,
+	}
+	hd := lgdisc.NewHTTPDiscovery(httpCfg, d.buildRegisterDto(), nil, lglogging.NewQuiet())
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	dev, err := hd.RegisterWithDevice(ctx, ip, port, proto)
+	if err != nil {
+		return err
+	}
+	d.RecordDevice(dev)
+	return nil
+}
+
+// RecordDevice records a peer discovered via localgo multicast or HTTP /register.
+func (d *Discovery) RecordDevice(dev *lgmodel.Device) (PeerInfo, bool) {
+	if dev == nil {
+		return PeerInfo{}, false
+	}
+	fp := strings.ToUpper(strings.TrimSpace(dev.Fingerprint))
 	if fp != "" && fp == d.identity.Fingerprint {
 		return PeerInfo{}, false // Ignore self
 	}
-	if strings.TrimSpace(msg.Alias) == "" {
-		msg.Alias = ip
+	alias := strings.TrimSpace(dev.Alias)
+	if alias == "" {
+		alias = dev.IP
 	}
-	port := msg.Port
+	port := dev.Port
 	if port <= 0 {
 		port = LocalSendDefaultPort
 	}
-	proto := strings.ToLower(strings.TrimSpace(msg.Protocol))
+	proto := strings.ToLower(strings.TrimSpace(string(dev.Protocol)))
 	if proto != "http" && proto != "https" {
 		proto = "https"
 	}
 	id := fp
 	if id == "" {
-		id = fmt.Sprintf("%s:%d", ip, port)
+		id = fmt.Sprintf("%s:%d", dev.IP, port)
+	}
+	modelStr := ""
+	if dev.DeviceModel != nil {
+		modelStr = strings.TrimSpace(*dev.DeviceModel)
 	}
 
 	peer := PeerInfo{
 		ID:          id,
-		IP:          ip,
+		IP:          dev.IP,
 		Port:        port,
 		Protocol:    proto,
-		Alias:       strings.TrimSpace(msg.Alias),
-		Version:     strings.TrimSpace(msg.Version),
-		DeviceModel: strings.TrimSpace(msg.DeviceModel),
-		DeviceType:  strings.TrimSpace(msg.DeviceType),
+		Alias:       alias,
+		Version:     strings.TrimSpace(dev.Version),
+		DeviceModel: modelStr,
+		DeviceType:  strings.TrimSpace(string(dev.DeviceType)),
 		Fingerprint: fp,
-		Download:    msg.Download,
+		Download:    dev.Download,
 		Trusted:     d.settings.IsTrusted(fp),
 		LastSeen:    time.Now().UnixMilli(),
 	}
@@ -260,57 +362,22 @@ func (d *Discovery) GetPeer(id string) (PeerInfo, bool) {
 	return p, ok
 }
 
-func (d *Discovery) readLoop(conn *net.UDPConn, stopCh <-chan struct{}) {
-	defer d.wg.Done()
-	buf := make([]byte, 4096)
-	for {
-		_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-		n, addr, err := conn.ReadFromUDP(buf)
-		select {
-		case <-stopCh:
-			return
-		default:
-		}
-		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				continue
-			}
-			return
-		}
-		if n == 0 || addr == nil {
-			continue
-		}
-		var msg AnnouncePayload
-		if json.Unmarshal(buf[:n], &msg) != nil {
-			continue
-		}
-		peer, ok := d.RecordPeer(addr.IP.String(), msg)
-		if !ok {
-			continue
-		}
-		// LocalSend v2: when another peer broadcasts announce=true, reply via HTTP /register
-		// (falling back to UDP announce=false) so it discovers us immediately.
-		if msg.Announce {
-			go d.replyToPeer(peer, conn)
-		}
-	}
-}
-
-func (d *Discovery) keepAliveLoop(stopCh <-chan struct{}) {
+func (d *Discovery) keepAliveLoop(ctx context.Context) {
 	defer d.wg.Done()
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-stopCh:
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			d.pruneStale(90 * time.Second)
 			d.mu.RLock()
-			conn := d.udpConn
+			mc := d.multicast
 			d.mu.RUnlock()
-			if conn != nil {
-				d.sendMulticast(conn, true)
+			if mc != nil {
+				mc.SetDto(d.buildMulticastDto(false))
+				_ = mc.SendDiscoveryAnnouncement()
 			}
 		}
 	}
@@ -330,68 +397,6 @@ func (d *Discovery) pruneStale(maxAge time.Duration) {
 	if changed && d.onPeerChange != nil {
 		d.onPeerChange()
 	}
-}
-
-func (d *Discovery) sendMulticast(conn *net.UDPConn, announce bool) {
-	raw, err := json.Marshal(d.LocalInfo(announce))
-	if err != nil {
-		return
-	}
-	dst := &net.UDPAddr{IP: net.ParseIP(LocalSendMulticastIP), Port: d.port}
-	_, _ = conn.WriteToUDP(raw, dst)
-}
-
-func (d *Discovery) replyToPeer(peer PeerInfo, conn *net.UDPConn) {
-	if err := d.postRegister(peer.Protocol, peer.IP, peer.Port); err != nil && conn != nil {
-		// Fallback to UDP multicast reply with announce=false
-		d.sendMulticast(conn, false)
-	}
-}
-
-func (d *Discovery) probeUnicastPeer(ip string, port int) {
-	// Try HTTPS first (LocalSend default), then HTTP fallback.
-	if err := d.postRegister("https", ip, port); err != nil {
-		_ = d.postRegister("http", ip, port)
-	}
-}
-
-func (d *Discovery) postRegister(proto, ip string, port int) error {
-	payload, err := json.Marshal(d.LocalInfo(false))
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	url := fmt.Sprintf("%s://%s:%d/api/localsend/v2/register", proto, ip, port)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := d.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("register HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
-	if err != nil {
-		return err
-	}
-	var peerMsg AnnouncePayload
-	if err := json.Unmarshal(body, &peerMsg); err != nil {
-		return err
-	}
-	if peerMsg.Port <= 0 {
-		peerMsg.Port = port
-	}
-	if peerMsg.Protocol == "" {
-		peerMsg.Protocol = proto
-	}
-	d.RecordPeer(ip, peerMsg)
-	return nil
 }
 
 // readARPNeighbors parses Linux /proc/net/arp for reachable IPv4 hosts on iface.

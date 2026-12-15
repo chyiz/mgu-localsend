@@ -29,7 +29,8 @@ type SpoolItem struct {
 	SenderAlias string `json:"senderAlias,omitempty"` // for inbox items
 	SenderFP    string `json:"senderFingerprint,omitempty"`
 	CreatedAt   int64  `json:"createdAt"`
-	StoredRel   string `json:"storedRel"` // relative path inside bucket dir
+	StoredRel   string `json:"storedRel"`            // relative path inside bucket dir
+	StoredPath  string `json:"storedPath,omitempty"` // absolute path on head unit (populated on read)
 }
 
 // StorageStats summarizes disk usage and caps for the UI Settings screen.
@@ -81,14 +82,116 @@ func NewStorage(dataDir, usbRoot string, settings *SettingsStore) (*Storage, err
 		inbox:    map[string]SpoolItem{},
 		outbox:   map[string]SpoolItem{},
 	}
-	for _, sub := range []string{"inbox", "outbox"} {
+	for _, sub := range []string{"inbox", "outbox", "incoming_tmp"} {
 		if err := os.MkdirAll(filepath.Join(dataDir, sub), 0o750); err != nil {
 			return nil, fmt.Errorf("create spool dir %s: %w", sub, err)
 		}
 	}
 	st.loadIndex("inbox", st.inbox)
 	st.loadIndex("outbox", st.outbox)
+	st.CleanIncomingTmp()
 	return st, nil
+}
+
+// IncomingTmpDir returns the staging directory used by localgo's receive handler
+// before files are atomically indexed into the capped inbox.
+func (s *Storage) IncomingTmpDir() string {
+	return filepath.Join(s.dataDir, "incoming_tmp")
+}
+
+// CleanIncomingTmp removes any leftover partial/staged incoming files.
+func (s *Storage) CleanIncomingTmp() {
+	dir := s.IncomingTmpDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+	}
+}
+
+// RemainingQuotaBytes returns how many bytes remain under MaxSpoolBytes.
+func (s *Storage) RemainingQuotaBytes() int64 {
+	cfg := s.settings.Snapshot()
+	if cfg.MaxSpoolBytes <= 0 {
+		return 0
+	}
+	s.mu.RLock()
+	used := s.usedBytesLocked()
+	s.mu.RUnlock()
+	rem := cfg.MaxSpoolBytes - used
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+// IngestInboxFile atomically moves a file received by localgo into the capped inbox spool
+// and records its metadata (sender, hash, storage path) in inbox/index.json.
+func (s *Storage) IngestInboxFile(srcPath, originalName, mimeType, senderAlias, senderFP string) (SpoolItem, error) {
+	info, err := os.Stat(srcPath)
+	if err != nil {
+		return SpoolItem{}, err
+	}
+	if err := s.CheckSpace(info.Size()); err != nil {
+		_ = os.Remove(srcPath)
+		return SpoolItem{}, err
+	}
+
+	// Compute SHA-256 of the received file.
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return SpoolItem{}, err
+	}
+	h := sha256.New()
+	_, copyErr := io.Copy(h, f)
+	_ = f.Close()
+	if copyErr != nil {
+		_ = os.Remove(srcPath)
+		return SpoolItem{}, copyErr
+	}
+
+	safeName := sanitizeFileName(originalName)
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = guessMimeType(safeName)
+	}
+	id := randomID(8)
+	storedRel := id + "_" + safeName
+	finalPath := filepath.Join(s.dataDir, "inbox", storedRel)
+	if err := os.Rename(srcPath, finalPath); err != nil {
+		if cerr := copyFileAtomic(srcPath, finalPath, 0o640); cerr != nil {
+			_ = os.Remove(srcPath)
+			return SpoolItem{}, cerr
+		}
+		_ = os.Remove(srcPath)
+	} else {
+		_ = os.Chmod(finalPath, 0o640)
+	}
+
+	item := SpoolItem{
+		ID:          id,
+		Bucket:      "inbox",
+		FileName:    safeName,
+		Title:       safeName,
+		MimeType:    mimeType,
+		Size:        info.Size(),
+		SHA256:      hex.EncodeToString(h.Sum(nil)),
+		SenderAlias: senderAlias,
+		SenderFP:    strings.ToUpper(strings.TrimSpace(senderFP)),
+		CreatedAt:   time.Now().UnixMilli(),
+		StoredRel:   storedRel,
+		StoredPath:  finalPath,
+	}
+
+	s.mu.Lock()
+	s.inbox[id] = item
+	err = s.saveIndexLocked("inbox", s.inbox)
+	s.mu.Unlock()
+	if err != nil {
+		return SpoolItem{}, err
+	}
+	return item, nil
 }
 
 func (s *Storage) indexPath(bucket string) string {
@@ -263,6 +366,7 @@ func (s *Storage) SaveInboxStream(r io.Reader, fileName, mimeType, expectedSHA25
 		SenderFP:    strings.ToUpper(strings.TrimSpace(senderFP)),
 		CreatedAt:   time.Now().UnixMilli(),
 		StoredRel:   storedRel,
+		StoredPath:  finalPath,
 	}
 
 	s.mu.Lock()
@@ -342,8 +446,9 @@ func (s *Storage) EnqueueOutbox(srcPath, title, mimeType, sourceApp string) (Spo
 		Size:      written,
 		SHA256:    hex.EncodeToString(hasher.Sum(nil)),
 		SourceApp: sourceApp,
-		CreatedAt: time.Now().UnixMilli(),
-		StoredRel: storedRel,
+		CreatedAt:  time.Now().UnixMilli(),
+		StoredRel:  storedRel,
+		StoredPath: finalPath,
 	}
 
 	s.mu.Lock()
@@ -370,6 +475,7 @@ func (s *Storage) List(bucket, extFilter string) []SpoolItem {
 		if extFilter != "" && !strings.HasSuffix(strings.ToLower(it.FileName), extFilter) {
 			continue
 		}
+		it.StoredPath = filepath.Join(s.dataDir, bucket, it.StoredRel)
 		out = append(out, it)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
@@ -392,6 +498,7 @@ func (s *Storage) GetPath(bucket, id string) (SpoolItem, string, error) {
 	if _, err := os.Stat(full); err != nil {
 		return SpoolItem{}, "", fmt.Errorf("stored file missing")
 	}
+	it.StoredPath = full
 	return it, full, nil
 }
 

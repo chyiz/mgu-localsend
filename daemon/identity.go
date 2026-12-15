@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	lgcrypto "github.com/bethropolis/localgo/pkg/crypto"
 )
 
 // Word lists for generating friendly LocalSend-style random device names
@@ -60,7 +62,18 @@ func randIndex(n int) int {
 type Identity struct {
 	TLSCert     tls.Certificate
 	CertDER     []byte
+	CertPEM     string
+	KeyPEM      string
 	Fingerprint string // 64-char uppercase hex SHA-256 of DER cert
+}
+
+// SecurityContext adapts Identity into localgo's StoredSecurityContext.
+func (id *Identity) SecurityContext() *lgcrypto.StoredSecurityContext {
+	return &lgcrypto.StoredSecurityContext{
+		Certificate:     id.CertPEM,
+		PrivateKey:      id.KeyPEM,
+		CertificateHash: strings.ToLower(id.Fingerprint),
+	}
 }
 
 // LoadOrCreateIdentity loads a persisted ECDSA P-256 cert/key from dir or creates one.
@@ -105,6 +118,8 @@ func loadIdentity(certPath, keyPath string) (*Identity, error) {
 	return &Identity{
 		TLSCert:     tlsCert,
 		CertDER:     tlsCert.Certificate[0],
+		CertPEM:     string(certPEM),
+		KeyPEM:      string(keyPEM),
 		Fingerprint: CertFingerprint(tlsCert.Certificate[0]),
 	}, nil
 }
@@ -173,6 +188,8 @@ func createAndSaveIdentity(certPath, keyPath string) (*Identity, error) {
 	return &Identity{
 		TLSCert:     tlsCert,
 		CertDER:     der,
+		CertPEM:     string(certPEM),
+		KeyPEM:      string(keyPEM),
 		Fingerprint: CertFingerprint(der),
 	}, nil
 }

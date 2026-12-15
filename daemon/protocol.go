@@ -1,45 +1,35 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	lgconfig "github.com/bethropolis/localgo/pkg/config"
+	lgevents "github.com/bethropolis/localgo/pkg/events"
+	lghistory "github.com/bethropolis/localgo/pkg/history"
+	lglogging "github.com/bethropolis/localgo/pkg/logging"
+	lgmodel "github.com/bethropolis/localgo/pkg/model"
+	lgsend "github.com/bethropolis/localgo/pkg/send"
+	lgserver "github.com/bethropolis/localgo/pkg/server"
+	lghandlers "github.com/bethropolis/localgo/pkg/server/handlers"
 )
 
-// LocalSend v2.1/v2.2 protocol JSON structures.
-
+// LSFileMeta describes one file in a pending inbound transfer.
 type LSFileMeta struct {
 	ID       string `json:"id"`
 	FileName string `json:"fileName"`
 	Size     int64  `json:"size"`
 	FileType string `json:"fileType"`
-	SHA256   string `json:"sha256,omitempty"`
-	Preview  string `json:"preview,omitempty"`
-}
-
-type LSPrepareUploadReq struct {
-	Info  AnnouncePayload       `json:"info"`
-	Files map[string]LSFileMeta `json:"files"`
-}
-
-type LSPrepareUploadResp struct {
-	SessionID string            `json:"sessionId"`
-	Files     map[string]string `json:"files"`
 }
 
 // PendingIncoming describes an inbound transfer waiting for driver Accept/Decline.
@@ -71,23 +61,11 @@ type ActiveTransfer struct {
 	Error       string `json:"error,omitempty"`
 }
 
-type incomingSession struct {
-	id          string
-	senderAlias string
-	senderModel string
-	senderIP    string
-	senderFP    string
-	files       map[string]LSFileMeta
-	tokens      map[string]string
-	completed   map[string]bool
-	totalBytes  int64
-	bytesDone   int64
-	fileBytes   map[string]int64
-	decisionCh  chan bool
-	approved    bool
-	cancelled   bool
-	cancelFn    context.CancelFunc
-	createdAt   time.Time
+// SendSpec identifies one local file to upload to a peer.
+type SendSpec struct {
+	Path     string
+	FileName string
+	MimeType string
 }
 
 // ProtocolHooks receives notifications from the LocalSend server/client engine.
@@ -97,7 +75,20 @@ type ProtocolHooks struct {
 	OnTransferDone   func(tr ActiveTransfer, savedItems []SpoolItem)
 }
 
-// ProtocolEngine runs the LocalSend v2.1/v2.2 HTTPS/mTLS server (on-demand) and outbound client.
+type inboundBatch struct {
+	transferID  string
+	senderAlias string
+	senderFP    string
+	filesTotal  int
+	filesDone   int
+	bytesTotal  int64
+	fileBytes   map[string]int64
+	saved       []SpoolItem
+}
+
+// ProtocolEngine delegates LocalSend v1/v2/v2.2/v3 server and outbound transfers
+// to localgo while enforcing BMW MGU's on-demand lifecycle, verified-cert trust,
+// and capped inbox spooling.
 type ProtocolEngine struct {
 	mu          sync.Mutex
 	identity    *Identity
@@ -105,51 +96,30 @@ type ProtocolEngine struct {
 	storage     *Storage
 	discovery   *Discovery
 	hooks       ProtocolHooks
-	httpClient  *http.Client
-	approvalTTL time.Duration
+	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 
-	server     *http.Server
-	listener   net.Listener
-	serving    bool
-	incoming   map[string]*incomingSession
-	pending    *PendingIncoming
-	activeTr   *ActiveTransfer
-	outCancel  context.CancelFunc
-	savedBatch []SpoolItem
+	server       *lgserver.Server
+	serverCfg    *lgconfig.Config
+	serverCancel context.CancelFunc
+	serverDone   chan struct{}
+	eventUnsub   func()
+	serving      bool
+
+	pending        *PendingIncoming
+	pendingVerFP   string // verified TLS client cert FP for current pending transfer
+	inbound        *inboundBatch
+	activeTr       *ActiveTransfer
+	outCancel      context.CancelFunc
+	lastProgressAt time.Time
 }
 
-// NewProtocolEngine creates the LocalSend v2.1/v2.2 engine with mTLS client support.
+// NewProtocolEngine creates the localgo-backed protocol engine.
 func NewProtocolEngine(identity *Identity, settings *SettingsStore, storage *Storage, hooks ProtocolHooks) *ProtocolEngine {
-	clientCert := identity.TLSCert
-	tlsCfg := &tls.Config{
-		Certificates: []tls.Certificate{clientCert},
-		// LocalSend v2.2 servers (e.g. iOS/Rust) advertise their own self-signed DN in
-		// CertificateRequest.AcceptableCAs. Without GetClientCertificate, Go's crypto/tls
-		// filters Certificates by matching AcceptableCAs and silently sends no client cert,
-		// causing "remote error: tls: certificate required". Always present our cert here.
-		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			return &clientCert, nil
-		},
-		InsecureSkipVerify: true, // LocalSend pins/trusts by self-signed cert SHA-256 fingerprint
-		MinVersion:         tls.VersionTLS12,
-	}
-	client := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig:       tlsCfg,
-			DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
-			TLSHandshakeTimeout:   5 * time.Second,
-			ResponseHeaderTimeout: 65 * time.Second, // Allow receiver up to 60s to tap Accept
-			DisableKeepAlives:     false,
-		},
-	}
 	return &ProtocolEngine{
-		identity:    identity,
-		settings:    settings,
-		storage:     storage,
-		hooks:       hooks,
-		httpClient:  client,
-		approvalTTL: 60 * time.Second,
-		incoming:    map[string]*incomingSession{},
+		identity: identity,
+		settings: settings,
+		storage:  storage,
+		hooks:    hooks,
 	}
 }
 
@@ -160,118 +130,167 @@ func (p *ProtocolEngine) AttachDiscovery(d *Discovery) {
 	p.mu.Unlock()
 }
 
-// HTTPClient returns the shared mTLS-enabled HTTP client for discovery & transfers.
-func (p *ProtocolEngine) HTTPClient() *http.Client {
-	return p.httpClient
+// SetDialContext overrides the outbound dialer used by localgo's SendToDevice (for sandboxed tests).
+func (p *ProtocolEngine) SetDialContext(fn func(ctx context.Context, network, addr string) (net.Conn, error)) {
+	p.mu.Lock()
+	p.dialContext = fn
+	p.mu.Unlock()
 }
 
-// StartServer starts the LocalSend HTTPS server on bindIP:port.
-// Uses RequestClientCert so both LocalSend v2.2 (mTLS) and older v2.0/v2.1 clients connect cleanly.
+// UpdateAlias updates the running localgo server's announced alias if active.
+func (p *ProtocolEngine) UpdateAlias(alias string) {
+	p.mu.Lock()
+	if p.serverCfg != nil {
+		p.serverCfg.Alias = alias
+	}
+	p.mu.Unlock()
+}
+
+func (p *ProtocolEngine) buildLocalgoConfig(bindIP string, port int) *lgconfig.Config {
+	cfg := p.settings.Snapshot()
+	modelName := "BMW iDrive"
+	maxTotal := p.storage.RemainingQuotaBytes()
+	if maxTotal <= 0 {
+		maxTotal = cfg.MaxSpoolBytes
+	}
+	return &lgconfig.Config{
+		Alias:               cfg.Alias,
+		Port:                port,
+		BindAddress:         bindIP,
+		MulticastGroup:      LocalSendMulticastIP,
+		DeviceModel:         &modelName,
+		DeviceType:          lgmodel.DeviceTypeHeadless,
+		HttpsEnabled:        true,
+		SecurityContext:     p.identity.SecurityContext(),
+		DownloadDir:         p.storage.IncomingTmpDir(),
+		AutoAccept:          false, // Routed through PendingRegistry for verified-cert check + iDrive prompt
+		NoClipboard:         true,  // Headless car unit: save text transfers as files
+		Quiet:               true,
+		HistoryFile:         lghistory.DisabledSentinel,
+		FileConflictResolve: "rename",
+		MaxTotalSize:        maxTotal,
+		Concurrency:         2,
+	}
+}
+
+// StartServer starts localgo's HTTPS/mTLS server bound to bindIP:port.
 func (p *ProtocolEngine) StartServer(bindIP net.IP, port int) (int, error) {
+	return p.startServer(bindIP.String(), port, nil)
+}
+
+// StartServerOnListener starts localgo's HTTPS/mTLS server on an existing net.Listener (used by tests).
+func (p *ProtocolEngine) StartServerOnListener(ln net.Listener) error {
+	port := 0
+	if ta, ok := ln.Addr().(*net.TCPAddr); ok {
+		port = ta.Port
+	}
+	_, err := p.startServer("127.0.0.1", port, ln)
+	return err
+}
+
+func (p *ProtocolEngine) startServer(bindHost string, port int, customLn net.Listener) (int, error) {
 	p.mu.Lock()
 	if p.serving {
-		actual := 0
-		if addr, ok := p.listener.Addr().(*net.TCPAddr); ok {
-			actual = addr.Port
-		}
+		actual := p.serverCfg.Port
 		p.mu.Unlock()
 		return actual, nil
 	}
+	p.storage.CleanIncomingTmp()
+	lcfg := p.buildLocalgoConfig(bindHost, port)
+	broker := lgevents.NewBroker()
+	subCh, unsub := broker.Subscribe()
+
+	srv := lgserver.NewServer(lcfg, lglogging.NewQuiet())
+	srv.SetEventBroker(broker)
+	srv.SetTransferHookEnabled(true)
+	if customLn != nil {
+		srv.SetListener(customLn)
+	}
+
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	readyCh := make(chan struct{}, 1)
+	errCh := make(chan error, 1)
+	doneCh := make(chan struct{})
+
+	p.server = srv
+	p.serverCfg = lcfg
+	p.serverCancel = srvCancel
+	p.serverDone = doneCh
+	p.eventUnsub = unsub
+	p.serving = true
 	p.mu.Unlock()
 
-	rawLn, err := net.Listen("tcp4", fmt.Sprintf("%s:%d", bindIP.String(), port))
-	if err != nil {
-		return 0, fmt.Errorf("listen tcp %s:%d: %w", bindIP, port, err)
-	}
-	actualPort := rawLn.Addr().(*net.TCPAddr).Port
-	if err := p.StartServerOnListener(rawLn); err != nil {
-		_ = rawLn.Close()
-		return 0, err
-	}
-	return actualPort, nil
-}
-
-// StartServerOnListener wraps an existing net.Listener with LocalSend's TLS server config.
-func (p *ProtocolEngine) StartServerOnListener(rawLn net.Listener) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.serving {
-		return nil
-	}
-
-	tlsCfg := &tls.Config{
-		Certificates: []tls.Certificate{p.identity.TLSCert},
-		ClientAuth:   tls.RequestClientCert,
-		MinVersion:   tls.VersionTLS12,
-	}
-	tlsLn := tls.NewListener(rawLn, tlsCfg)
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/localsend/v2/register", p.handleRegister)
-	mux.HandleFunc("/api/localsend/v2/info", p.handleInfo)
-	mux.HandleFunc("/api/localsend/v2/prepare-upload", p.handlePrepareUpload)
-	mux.HandleFunc("/api/localsend/v2/upload", p.handleUpload)
-	mux.HandleFunc("/api/localsend/v2/cancel", p.handleCancel)
-
-	srv := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	p.listener = tlsLn
-	p.server = srv
-	p.serving = true
-	p.incoming = map[string]*incomingSession{}
-	p.pending = nil
-
+	go p.consumeEvents(subCh)
 	go func() {
-		_ = srv.Serve(tlsLn)
+		defer close(doneCh)
+		if err := srv.Start(srvCtx, readyCh); err != nil {
+			select {
+			case errCh <- err:
+			default:
+			}
+		}
 	}()
-	return nil
+
+	select {
+	case <-readyCh:
+		return lcfg.Port, nil
+	case err := <-errCh:
+		p.StopServer()
+		return 0, err
+	case <-time.After(5 * time.Second):
+		p.StopServer()
+		return 0, fmt.Errorf("timed out starting localgo server")
+	}
 }
 
-// StopServer cancels active incoming/outgoing transfers and shuts down the HTTPS listener immediately.
+// StopServer cleanly shuts down localgo's HTTPS server and rejects any waiting transfers.
 func (p *ProtocolEngine) StopServer() {
 	p.mu.Lock()
 	srv := p.server
-	ln := p.listener
+	cancel := p.serverCancel
+	done := p.serverDone
+	unsub := p.eventUnsub
+	outCancel := p.outCancel
 	p.server = nil
-	p.listener = nil
+	p.serverCfg = nil
+	p.serverCancel = nil
+	p.serverDone = nil
+	p.eventUnsub = nil
 	p.serving = false
-
-	for _, sess := range p.incoming {
-		sess.cancelled = true
-		if sess.cancelFn != nil {
-			sess.cancelFn()
-		}
-		select {
-		case sess.decisionCh <- false:
-		default:
-		}
-	}
-	p.incoming = map[string]*incomingSession{}
 	p.pending = nil
-	if p.outCancel != nil {
-		p.outCancel()
-		p.outCancel = nil
-	}
+	p.pendingVerFP = ""
+	p.inbound = nil
 	p.activeTr = nil
+	p.outCancel = nil
 	p.mu.Unlock()
 
+	if outCancel != nil {
+		outCancel()
+	}
 	if srv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		_ = srv.Shutdown(ctx)
+		if reg := srv.PendingRegistry(); reg != nil {
+			for _, pt := range reg.List() {
+				reg.Decide(pt.ID, false)
+			}
+		}
+		srv.RequestShutdown()
+	}
+	if cancel != nil {
 		cancel()
 	}
-	if ln != nil {
-		_ = ln.Close()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
 	}
-	if p.hooks.OnTransferActive != nil {
-		p.hooks.OnTransferActive(false)
+	if unsub != nil {
+		unsub()
 	}
+	p.storage.CleanIncomingTmp()
 }
 
-// SnapshotStatus returns current pending incoming prompt and active transfer progress.
+// SnapshotStatus returns copies of the pending incoming prompt and active transfer progress.
 func (p *ProtocolEngine) SnapshotStatus() (*PendingIncoming, *ActiveTransfer) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -289,52 +308,68 @@ func (p *ProtocolEngine) SnapshotStatus() (*PendingIncoming, *ActiveTransfer) {
 	return pend, tr
 }
 
-// RespondIncoming approves or declines a waiting incoming transfer prompt.
+// RespondIncoming accepts or declines a waiting incoming transfer prompt.
 func (p *ProtocolEngine) RespondIncoming(transferID string, accept bool) error {
 	p.mu.Lock()
-	sess, ok := p.incoming[transferID]
-	if !ok {
+	srv := p.server
+	pend := p.pending
+	verFP := p.pendingVerFP
+	if srv == nil || pend == nil {
 		p.mu.Unlock()
-		return fmt.Errorf("no pending incoming transfer with id %s", transferID)
+		return fmt.Errorf("no pending transfer")
+	}
+	if transferID != "" && transferID != pend.TransferID {
+		p.mu.Unlock()
+		return fmt.Errorf("transfer prompt expired")
+	}
+	id := pend.TransferID
+	if accept {
+		p.inbound = &inboundBatch{
+			transferID:  id,
+			senderAlias: pend.SenderAlias,
+			senderFP:    firstNonEmpty(verFP, pend.SenderFP),
+			filesTotal:  pend.TotalFiles,
+			bytesTotal:  pend.TotalBytes,
+			fileBytes:   map[string]int64{},
+		}
+		p.activeTr = &ActiveTransfer{
+			TransferID: id,
+			Direction:  "in",
+			PeerAlias:  pend.SenderAlias,
+			FilesTotal: pend.TotalFiles,
+			BytesTotal: pend.TotalBytes,
+			State:      "transferring",
+		}
 	}
 	p.pending = nil
-	if accept {
-		sess.approved = true
-	} else {
-		sess.cancelled = true
-	}
-	ch := sess.decisionCh
-	fp, alias, model := sess.senderFP, sess.senderAlias, sess.senderModel
+	p.pendingVerFP = ""
 	p.mu.Unlock()
 
-	if accept && fp != "" {
-		// Record accepted device in Trusted list (only auto-accepts if user explicitly enables setting).
-		_ = p.settings.TrustDevice(fp, alias, model)
+	if accept && verFP != "" {
+		// Record verified TLS client certificate fingerprint so Auto-Accept Trusted can trust this peer later.
+		_ = p.settings.TrustDevice(verFP, pend.SenderAlias, pend.SenderModel)
 	}
-	select {
-	case ch <- accept:
-	default:
+	if accept {
+		p.notifyTransferActive(true)
+	}
+	if reg := srv.PendingRegistry(); reg != nil {
+		if !reg.Decide(id, accept) {
+			p.clearInboundIfMatching(id)
+			return fmt.Errorf("transfer prompt expired")
+		}
 	}
 	p.notifyState()
 	return nil
 }
 
-// CancelActiveTransfer cancels the current incoming or outgoing transfer.
+// CancelActiveTransfer aborts the active outbound upload or rejects a pending inbound prompt.
 func (p *ProtocolEngine) CancelActiveTransfer() {
 	p.mu.Lock()
 	outCancel := p.outCancel
-	for _, sess := range p.incoming {
-		sess.cancelled = true
-		if sess.cancelFn != nil {
-			sess.cancelFn()
-		}
-		select {
-		case sess.decisionCh <- false:
-		default:
-		}
-	}
-	p.incoming = map[string]*incomingSession{}
+	srv := p.server
+	pend := p.pending
 	p.pending = nil
+	p.pendingVerFP = ""
 	if p.activeTr != nil {
 		p.activeTr.State = "cancelled"
 	}
@@ -343,660 +378,439 @@ func (p *ProtocolEngine) CancelActiveTransfer() {
 	if outCancel != nil {
 		outCancel()
 	}
-	if p.hooks.OnTransferActive != nil {
-		p.hooks.OnTransferActive(false)
+	if srv != nil && pend != nil {
+		if reg := srv.PendingRegistry(); reg != nil {
+			reg.Decide(pend.TransferID, false)
+		}
 	}
 	p.notifyState()
 }
 
-// --- Inbound HTTP Handlers ---
+func (p *ProtocolEngine) consumeEvents(ch <-chan lgevents.Event) {
+	for ev := range ch {
+		switch ev.Type {
+		case lgevents.TypeDeviceDiscovered:
+			if dev, ok := ev.Data.(*lgmodel.Device); ok {
+				p.mu.Lock()
+				disc := p.discovery
+				p.mu.Unlock()
+				if disc != nil {
+					disc.RecordDevice(dev)
+				}
+			}
 
-func (p *ProtocolEngine) handleInfo(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+		case lgevents.TypeTransferPending:
+			if pt, ok := ev.Data.(lghandlers.PendingTransfer); ok {
+				p.handlePendingEvent(pt)
+			}
+
+		case lgevents.TypeTransferProgress:
+			if m, ok := ev.Data.(map[string]interface{}); ok {
+				p.handleProgressEvent(m)
+			}
+
+		case lgevents.TypeTransferComplete:
+			if m, ok := ev.Data.(map[string]interface{}); ok {
+				p.handleCompleteEvent(m)
+			}
+
+		case lgevents.TypeTransferRejected:
+			if m, ok := ev.Data.(map[string]string); ok {
+				p.handleRejectedEvent(m["pendingId"])
+			}
+		}
 	}
-	writeJSON(w, http.StatusOK, p.localInfo())
 }
 
-func (p *ProtocolEngine) handleRegister(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var msg AnnouncePayload
-	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&msg); err != nil {
-		http.Error(w, "invalid json", http.StatusBadRequest)
-		return
-	}
-	// Prefer verified TLS peer cert fingerprint if presented.
-	if fp := peerCertFingerprint(r); fp != "" {
-		msg.Fingerprint = fp
-	}
-	remoteIP := remoteHost(r.RemoteAddr)
-	if p.discovery != nil {
-		p.discovery.RecordPeer(remoteIP, msg)
-	}
-	writeJSON(w, http.StatusOK, p.localInfo())
-}
-
-func (p *ProtocolEngine) handlePrepareUpload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var req LSPrepareUploadReq
-	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
-		http.Error(w, "invalid request body", http.StatusBadRequest)
-		return
-	}
-	if len(req.Files) == 0 {
-		http.Error(w, "no files requested", http.StatusBadRequest)
-		return
-	}
-
+func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 	var totalBytes int64
-	fileList := make([]LSFileMeta, 0, len(req.Files))
-	for id, fm := range req.Files {
-		if fm.ID == "" {
-			fm.ID = id
-		}
-		if fm.Size < 0 {
-			http.Error(w, "invalid file size", http.StatusBadRequest)
-			return
-		}
-		totalBytes += fm.Size
-		fileList = append(fileList, fm)
+	files := make([]LSFileMeta, 0, len(pt.Files))
+	for _, f := range pt.Files {
+		totalBytes += f.Size
+		files = append(files, LSFileMeta{
+			ID:       f.ID,
+			FileName: f.Name,
+			Size:     f.Size,
+			FileType: f.Type,
+		})
 	}
 
-	if err := p.storage.CheckSpace(totalBytes); err != nil {
-		http.Error(w, err.Error(), http.StatusInsufficientStorage)
+	p.mu.Lock()
+	srv := p.server
+	p.mu.Unlock()
+	if srv == nil {
+		return
+	}
+	reg := srv.PendingRegistry()
+	if reg == nil {
 		return
 	}
 
-	remoteIP := remoteHost(r.RemoteAddr)
-	// Prefer verified TLS client certificate fingerprint for trust matching!
-	verifiedFP := peerCertFingerprint(r)
-	senderFP := verifiedFP
-	if senderFP == "" {
-		senderFP = strings.ToUpper(strings.TrimSpace(req.Info.Fingerprint))
-	}
-	senderAlias := strings.TrimSpace(req.Info.Alias)
-	if senderAlias == "" {
-		senderAlias = remoteIP
+	// Enforce our capped spool budget before prompting the driver.
+	if err := p.storage.CheckSpace(totalBytes); err != nil {
+		reg.Decide(pt.ID, false)
+		return
 	}
 
-	// Register sender in peer table as a bonus.
-	if p.discovery != nil {
-		infoCopy := req.Info
-		if senderFP != "" {
-			infoCopy.Fingerprint = senderFP
-		}
-		p.discovery.RecordPeer(remoteIP, infoCopy)
-	}
+	verifiedFP := strings.ToUpper(strings.TrimSpace(pt.VerifiedClientCert))
+	reportedFP := strings.ToUpper(strings.TrimSpace(pt.SenderFingerprint))
+	effectiveFP := firstNonEmpty(verifiedFP, reportedFP)
 
 	cfg := p.settings.Snapshot()
-	// Trust auto-accept ONLY when a real verified TLS cert matches Trusted (or fingerprint matches).
-	trusted := senderFP != "" && p.settings.IsTrusted(senderFP)
-	autoAccept := cfg.AutoAcceptTrusted && trusted
-
-	sessionID := randomID(12)
-	ctx, cancelFn := context.WithCancel(r.Context())
-	sess := &incomingSession{
-		id:          sessionID,
-		senderAlias: senderAlias,
-		senderModel: strings.TrimSpace(req.Info.DeviceModel),
-		senderIP:    remoteIP,
-		senderFP:    senderFP,
-		files:       req.Files,
-		tokens:      make(map[string]string, len(req.Files)),
-		completed:   map[string]bool{},
-		totalBytes:  totalBytes,
-		fileBytes:   map[string]int64{},
-		decisionCh:  make(chan bool, 1),
-		approved:    autoAccept,
-		cancelFn:    cancelFn,
-		createdAt:   time.Now(),
-	}
-
-	p.mu.Lock()
-	if p.pending != nil || (p.activeTr != nil && p.activeTr.State == "transferring") {
-		p.mu.Unlock()
-		cancelFn()
-		http.Error(w, "another transfer is in progress", http.StatusConflict)
-		return
-	}
-	p.incoming[sessionID] = sess
-	p.savedBatch = nil
-	if !autoAccept {
-		p.pending = &PendingIncoming{
-			TransferID:  sessionID,
-			SenderAlias: senderAlias,
-			SenderModel: sess.senderModel,
-			SenderIP:    remoteIP,
-			SenderFP:    senderFP,
-			Trusted:     trusted,
-			TotalFiles:  len(fileList),
-			TotalBytes:  totalBytes,
-			Files:       fileList,
-			CreatedAt:   time.Now().UnixMilli(),
+	// Security: Auto-Accept Trusted ONLY triggers when a verified TLS client certificate
+	// matches a previously trusted device fingerprint (never on self-reported JSON alone).
+	trustedVerified := verifiedFP != "" && p.settings.IsTrusted(verifiedFP)
+	if cfg.AutoAcceptTrusted && trustedVerified {
+		p.mu.Lock()
+		p.inbound = &inboundBatch{
+			transferID:  pt.ID,
+			senderAlias: pt.SenderAlias,
+			senderFP:    verifiedFP,
+			filesTotal:  len(files),
+			bytesTotal:  totalBytes,
+			fileBytes:   map[string]int64{},
 		}
-	}
-	p.mu.Unlock()
-
-	if p.hooks.OnTransferActive != nil {
-		p.hooks.OnTransferActive(true)
-	}
-	p.notifyState()
-
-	if !autoAccept {
-		timer := time.NewTimer(p.approvalTTL)
-		defer timer.Stop()
-		var accepted bool
-		select {
-		case accepted = <-sess.decisionCh:
-		case <-ctx.Done():
-			accepted = false
-		case <-timer.C:
-			accepted = false
-		}
-		if !accepted {
-			p.cleanupIncomingSession(sessionID)
-			http.Error(w, "transfer declined", http.StatusForbidden)
-			return
-		}
-	}
-
-	// Build file tokens; handle preview-only zero-byte text snippets directly.
-	tokens := make(map[string]string, len(req.Files))
-	var inlineSaved []SpoolItem
-	for id, fm := range req.Files {
-		if fm.Size == 0 && fm.Preview != "" {
-			name := fm.FileName
-			if name == "" {
-				name = "message.txt"
-			}
-			it, err := p.storage.SaveInboxStream(strings.NewReader(fm.Preview), name, "text/plain", "", senderAlias, senderFP, int64(len(fm.Preview)), nil)
-			if err == nil {
-				inlineSaved = append(inlineSaved, it)
-				sess.completed[id] = true
-				continue
-			}
-		}
-		tokens[id] = randomID(12)
-	}
-
-	p.mu.Lock()
-	sess.tokens = tokens
-	if len(tokens) == 0 {
-		delete(p.incoming, sessionID)
-		p.pending = nil
-		doneTr := ActiveTransfer{
-			TransferID: sessionID,
+		p.activeTr = &ActiveTransfer{
+			TransferID: pt.ID,
 			Direction:  "in",
-			PeerAlias:  senderAlias,
-			FilesDone:  len(inlineSaved),
-			FilesTotal: len(req.Files),
-			BytesDone:  totalBytes,
+			PeerAlias:  pt.SenderAlias,
+			FilesTotal: len(files),
 			BytesTotal: totalBytes,
-			Percent:    100,
-			State:      "done",
+			State:      "transferring",
 		}
-		p.activeTr = &doneTr
 		p.mu.Unlock()
-		if p.hooks.OnTransferActive != nil {
-			p.hooks.OnTransferActive(false)
-		}
-		if p.hooks.OnTransferDone != nil {
-			p.hooks.OnTransferDone(doneTr, inlineSaved)
-		}
+		p.notifyTransferActive(true)
+		reg.Decide(pt.ID, true)
 		p.notifyState()
-		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
-	p.activeTr = &ActiveTransfer{
-		TransferID: sessionID,
-		Direction:  "in",
-		PeerAlias:  senderAlias,
-		FilesDone:  len(inlineSaved),
-		FilesTotal: len(req.Files),
-		BytesDone:  0,
-		BytesTotal: totalBytes,
-		Percent:    0,
-		State:      "transferring",
+	pend := &PendingIncoming{
+		TransferID:  pt.ID,
+		SenderAlias: pt.SenderAlias,
+		SenderModel: pt.SenderModel,
+		SenderIP:    pt.SenderIP,
+		SenderFP:    effectiveFP,
+		Trusted:     trustedVerified,
+		TotalFiles:  len(files),
+		TotalBytes:  totalBytes,
+		Files:       files,
+		CreatedAt:   pt.CreatedAt,
 	}
-	p.savedBatch = inlineSaved
+
+	p.mu.Lock()
+	// Fail fast if another prompt is already shown.
+	if p.pending != nil {
+		p.mu.Unlock()
+		reg.Decide(pt.ID, false)
+		return
+	}
+	p.pending = pend
+	p.pendingVerFP = verifiedFP
 	p.mu.Unlock()
 	p.notifyState()
-
-	writeJSON(w, http.StatusOK, LSPrepareUploadResp{
-		SessionID: sessionID,
-		Files:     tokens,
-	})
 }
 
-func (p *ProtocolEngine) handleUpload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	q := r.URL.Query()
-	sessionID := q.Get("sessionId")
-	fileID := q.Get("fileId")
-	token := q.Get("token")
-	if sessionID == "" || fileID == "" || token == "" {
-		http.Error(w, "missing query parameters", http.StatusBadRequest)
-		return
-	}
+func (p *ProtocolEngine) handleProgressEvent(m map[string]interface{}) {
+	fileName, _ := m["file"].(string)
+	written := toInt64(m["bytes"])
+	total := toInt64(m["total"])
 
 	p.mu.Lock()
-	sess, ok := p.incoming[sessionID]
-	if !ok || !sess.approved || sess.cancelled {
+	if p.activeTr == nil || p.activeTr.Direction != "in" {
 		p.mu.Unlock()
-		http.Error(w, "invalid session", http.StatusForbidden)
 		return
 	}
-	expectedToken, ok := sess.tokens[fileID]
-	if !ok || expectedToken != token {
-		p.mu.Unlock()
-		http.Error(w, "invalid token", http.StatusForbidden)
-		return
+	if p.inbound != nil {
+		p.inbound.fileBytes[fileName] = written
+		var sum int64
+		for _, v := range p.inbound.fileBytes {
+			sum += v
+		}
+		p.activeTr.BytesDone = sum
+		if p.activeTr.BytesTotal <= 0 && total > 0 {
+			p.activeTr.BytesTotal = total
+		}
 	}
-	fm := sess.files[fileID]
-	senderAlias, senderFP := sess.senderAlias, sess.senderFP
-	if p.activeTr != nil && p.activeTr.TransferID == sessionID {
-		p.activeTr.CurrentFile = fm.FileName
+	p.activeTr.CurrentFile = fileName
+	if p.activeTr.BytesTotal > 0 {
+		pct := int((p.activeTr.BytesDone * 100) / p.activeTr.BytesTotal)
+		if pct > 100 {
+			pct = 100
+		}
+		p.activeTr.Percent = pct
+	}
+	now := time.Now()
+	shouldEmit := now.Sub(p.lastProgressAt) >= 200*time.Millisecond || (total > 0 && written >= total)
+	if shouldEmit {
+		p.lastProgressAt = now
 	}
 	p.mu.Unlock()
-	p.notifyState()
 
-	lastEmit := time.Now()
-	maxAllowed := fm.Size
-	if maxAllowed <= 0 {
-		maxAllowed = p.settings.Snapshot().MaxSpoolBytes
+	if shouldEmit {
+		p.notifyState()
 	}
+}
 
-	saved, err := p.storage.SaveInboxStream(r.Body, fm.FileName, fm.FileType, fm.SHA256, senderAlias, senderFP, maxAllowed, func(written int64) {
-		if time.Since(lastEmit) < 150*time.Millisecond && written < fm.Size {
-			return
-		}
-		lastEmit = time.Now()
-		p.updateIncomingProgress(sessionID, fileID, written)
-	})
-	if err != nil {
-		var cmErr *ChecksumMismatchError
-		if errors.As(err, &cmErr) {
-			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	var finishedTr *ActiveTransfer
-	var finishedItems []SpoolItem
+func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
+	fileName, _ := m["file"].(string)
+	senderAlias, _ := m["senderAlias"].(string)
+	savedPath, _ := m["path"].(string)
+	fileType, _ := m["fileType"].(string)
 
 	p.mu.Lock()
-	if curSess, exists := p.incoming[sessionID]; exists {
-		curSess.fileBytes[fileID] = saved.Size
-		curSess.completed[fileID] = true
-		p.savedBatch = append(p.savedBatch, saved)
-
-		var totalDone int64
-		for _, b := range curSess.fileBytes {
-			totalDone += b
+	senderFP := ""
+	if p.inbound != nil {
+		senderFP = p.inbound.senderFP
+		if senderAlias == "" {
+			senderAlias = p.inbound.senderAlias
 		}
-		curSess.bytesDone = totalDone
+	}
+	p.mu.Unlock()
 
-		if p.activeTr != nil && p.activeTr.TransferID == sessionID {
-			p.activeTr.FilesDone = len(curSess.completed)
-			p.activeTr.BytesDone = totalDone
-			p.activeTr.Percent = calcPercent(totalDone, curSess.totalBytes)
+	var item SpoolItem
+	var ingestErr error
+	if savedPath != "" && savedPath != "<clipboard>" {
+		item, ingestErr = p.storage.IngestInboxFile(savedPath, fileName, fileType, senderAlias, senderFP)
+	}
+
+	var doneTr *ActiveTransfer
+	var savedBatch []SpoolItem
+
+	p.mu.Lock()
+	if p.inbound != nil {
+		if ingestErr == nil && item.ID != "" {
+			p.inbound.saved = append(p.inbound.saved, item)
 		}
-
-		if len(curSess.completed) >= len(curSess.files) {
-			delete(p.incoming, sessionID)
-			if p.activeTr != nil && p.activeTr.TransferID == sessionID {
-				p.activeTr.Percent = 100
-				p.activeTr.State = "done"
-				cp := *p.activeTr
-				finishedTr = &cp
+		p.inbound.filesDone++
+		if p.activeTr != nil {
+			p.activeTr.FilesDone = p.inbound.filesDone
+			p.activeTr.CurrentFile = fileName
+		}
+		if p.inbound.filesDone >= p.inbound.filesTotal || p.inbound.filesTotal <= 1 {
+			tr := ActiveTransfer{
+				TransferID:  p.inbound.transferID,
+				Direction:   "in",
+				PeerAlias:   senderAlias,
+				CurrentFile: fileName,
+				FilesDone:   p.inbound.filesDone,
+				FilesTotal:  p.inbound.filesTotal,
+				BytesDone:   p.inbound.bytesTotal,
+				BytesTotal:  p.inbound.bytesTotal,
+				Percent:     100,
+				State:       "done",
 			}
-			finishedItems = append([]SpoolItem(nil), p.savedBatch...)
-			p.savedBatch = nil
+			if ingestErr != nil {
+				tr.State = "error"
+				tr.Error = ingestErr.Error()
+			}
+			doneTr = &tr
+			savedBatch = append([]SpoolItem(nil), p.inbound.saved...)
+			p.inbound = nil
+			p.activeTr = nil
 		}
 	}
 	p.mu.Unlock()
 
-	if finishedTr != nil {
-		if p.hooks.OnTransferActive != nil {
-			p.hooks.OnTransferActive(false)
-		}
+	if doneTr != nil {
+		p.notifyTransferActive(false)
 		if p.hooks.OnTransferDone != nil {
-			p.hooks.OnTransferDone(*finishedTr, finishedItems)
+			p.hooks.OnTransferDone(*doneTr, savedBatch)
 		}
+	} else {
+		p.notifyState()
 	}
-	p.notifyState()
-	w.WriteHeader(http.StatusOK)
 }
 
-func (p *ProtocolEngine) handleCancel(w http.ResponseWriter, r *http.Request) {
-	sessionID := r.URL.Query().Get("sessionId")
-	if sessionID != "" {
-		p.cleanupIncomingSession(sessionID)
-	}
-	w.WriteHeader(http.StatusOK)
-}
-
-func (p *ProtocolEngine) updateIncomingProgress(sessionID, fileID string, written int64) {
+func (p *ProtocolEngine) handleRejectedEvent(pendingID string) {
 	p.mu.Lock()
-	sess, ok := p.incoming[sessionID]
-	if ok && p.activeTr != nil && p.activeTr.TransferID == sessionID {
-		sess.fileBytes[fileID] = written
-		var totalDone int64
-		for _, b := range sess.fileBytes {
-			totalDone += b
-		}
-		p.activeTr.BytesDone = totalDone
-		p.activeTr.Percent = calcPercent(totalDone, sess.totalBytes)
-	}
-	p.mu.Unlock()
-	p.notifyState()
-}
-
-func (p *ProtocolEngine) cleanupIncomingSession(sessionID string) {
-	p.mu.Lock()
-	if sess, ok := p.incoming[sessionID]; ok {
-		sess.cancelled = true
-		if sess.cancelFn != nil {
-			sess.cancelFn()
-		}
-		delete(p.incoming, sessionID)
-	}
-	if p.pending != nil && p.pending.TransferID == sessionID {
+	changed := false
+	if p.pending != nil && (pendingID == "" || p.pending.TransferID == pendingID) {
 		p.pending = nil
-	}
-	if p.activeTr != nil && p.activeTr.TransferID == sessionID && p.activeTr.State != "done" {
-		p.activeTr.State = "cancelled"
+		p.pendingVerFP = ""
+		changed = true
 	}
 	p.mu.Unlock()
-
-	if p.hooks.OnTransferActive != nil {
-		p.hooks.OnTransferActive(false)
+	if changed {
+		p.notifyState()
 	}
-	p.notifyState()
 }
 
-// --- Outbound Client (Send from BMW MGU -> Phone/Laptop) ---
-
-// SendSpec describes one local file to upload to a LocalSend peer.
-type SendSpec struct {
-	Path     string
-	FileName string
-	MimeType string
+func (p *ProtocolEngine) clearInboundIfMatching(id string) {
+	p.mu.Lock()
+	cleared := false
+	if p.inbound != nil && p.inbound.transferID == id {
+		p.inbound = nil
+		p.activeTr = nil
+		cleared = true
+	}
+	p.mu.Unlock()
+	if cleared {
+		p.notifyTransferActive(false)
+	}
 }
 
-// SendFiles executes a complete LocalSend v2.1/v2.2 outbound transfer to peer.
-func (p *ProtocolEngine) SendFiles(parentCtx context.Context, peer PeerInfo, specs []SendSpec) (ActiveTransfer, error) {
+// SendFiles sends one or more local files to a discovered peer using localgo's SendToDevice
+// (full LocalSend v2.2 mTLS client cert, fingerprint pinning, SHA-256 verification, retries, and /cancel).
+func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []SendSpec) (ActiveTransfer, error) {
 	if len(specs) == 0 {
 		return ActiveTransfer{}, fmt.Errorf("no files selected")
 	}
 
-	filesMeta := make(map[string]LSFileMeta, len(specs))
-	filePaths := make(map[string]string, len(specs))
 	var totalBytes int64
-
-	for i, sp := range specs {
+	paths := make([]string, 0, len(specs))
+	opts := []lgsend.SendOption{
+		lgsend.WithNonInteractive(true),
+		lgsend.WithVerify(true),
+	}
+	for _, sp := range specs {
 		info, err := os.Stat(sp.Path)
 		if err != nil {
-			return ActiveTransfer{}, fmt.Errorf("read %s: %w", sp.FileName, err)
+			return ActiveTransfer{}, fmt.Errorf("cannot read %s: %w", sp.FileName, err)
 		}
-		digest, err := fileSHA256(sp.Path)
-		if err != nil {
-			return ActiveTransfer{}, fmt.Errorf("hash %s: %w", sp.FileName, err)
-		}
-		fid := fmt.Sprintf("f%d_%s", i+1, randomID(4))
-		name := sp.FileName
-		if name == "" {
-			name = filepath.Base(sp.Path)
-		}
-		mime := sp.MimeType
-		if mime == "" {
-			mime = guessMimeType(name)
-		}
-		filesMeta[fid] = LSFileMeta{
-			ID:       fid,
-			FileName: name,
-			Size:     info.Size(),
-			FileType: mime,
-			SHA256:   digest,
-		}
-		filePaths[fid] = sp.Path
 		totalBytes += info.Size()
+		paths = append(paths, sp.Path)
+		if sp.FileName != "" && sp.FileName != filepath.Base(sp.Path) {
+			opts = append(opts, lgsend.WithRemoteName(sp.Path, sp.FileName))
+		}
 	}
 
-	ctx, cancel := context.WithCancel(parentCtx)
-	transferID := randomID(8)
+	sendCtx, cancel := context.WithCancel(ctx)
+	trID := "out_" + randomID(6)
 
 	p.mu.Lock()
-	if p.activeTr != nil && p.activeTr.State == "transferring" {
+	if p.activeTr != nil {
 		p.mu.Unlock()
 		cancel()
-		return ActiveTransfer{}, fmt.Errorf("another transfer is already running")
+		return ActiveTransfer{}, fmt.Errorf("another transfer is already in progress")
 	}
-	p.outCancel = cancel
-	p.activeTr = &ActiveTransfer{
-		TransferID:  transferID,
+	dialFn := p.dialContext
+	tr := &ActiveTransfer{
+		TransferID:  trID,
 		Direction:   "out",
 		PeerAlias:   peer.Alias,
 		CurrentFile: specs[0].FileName,
-		FilesDone:   0,
 		FilesTotal:  len(specs),
-		BytesDone:   0,
 		BytesTotal:  totalBytes,
-		Percent:     0,
 		State:       "waiting",
 	}
+	p.activeTr = tr
+	p.outCancel = cancel
 	p.mu.Unlock()
 
-	if p.hooks.OnTransferActive != nil {
-		p.hooks.OnTransferActive(true)
-	}
+	p.notifyTransferActive(true)
 	p.notifyState()
 
 	defer func() {
 		cancel()
 		p.mu.Lock()
 		p.outCancel = nil
+		p.activeTr = nil
 		p.mu.Unlock()
-		if p.hooks.OnTransferActive != nil {
-			p.hooks.OnTransferActive(false)
-		}
+		p.notifyTransferActive(false)
 	}()
 
-	proto := peer.Protocol
-	if proto != "http" && proto != "https" {
-		proto = "https"
-	}
-	baseURL := fmt.Sprintf("%s://%s:%d", proto, peer.IP, peer.Port)
-
-	prepReqBody, err := json.Marshal(LSPrepareUploadReq{
-		Info:  p.localInfo(),
-		Files: filesMeta,
-	})
-	if err != nil {
-		return p.finishOutTransfer(transferID, "error", err.Error()), err
+	if dialFn != nil {
+		opts = append(opts, lgsend.WithDialContext(dialFn))
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/localsend/v2/prepare-upload", bytes.NewReader(prepReqBody))
-	if err != nil {
-		return p.finishOutTransfer(transferID, "error", err.Error()), err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		log.Printf("send prepare-upload to %s (%s) failed: %v", peer.Alias, baseURL, err)
-		state := "error"
-		if errors.Is(ctx.Err(), context.Canceled) {
-			state = "cancelled"
+	var progMu sync.Mutex
+	fileBytes := map[string]int64{}
+	opts = append(opts, lgsend.WithProgress(func(file string, done, total int64) {
+		progMu.Lock()
+		fileBytes[file] = done
+		var sum int64
+		for _, v := range fileBytes {
+			sum += v
 		}
-		return p.finishOutTransfer(transferID, state, friendlyNetError(err)), err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNoContent {
-		return p.finishOutTransfer(transferID, "done", ""), nil
-	}
-	if resp.StatusCode == http.StatusForbidden {
-		return p.finishOutTransfer(transferID, "cancelled", "Declined on "+peer.Alias), fmt.Errorf("declined on %s", peer.Alias)
-	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		return p.finishOutTransfer(transferID, "error", peer.Alias+" requires a PIN"), fmt.Errorf("receiver requires PIN")
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		msg := fmt.Sprintf("Receiver refused transfer (%d)", resp.StatusCode)
-		return p.finishOutTransfer(transferID, "error", msg), fmt.Errorf("%s: %s", msg, strings.TrimSpace(string(body)))
-	}
-
-	var prepResp LSPrepareUploadResp
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&prepResp); err != nil {
-		return p.finishOutTransfer(transferID, "error", "Invalid response from device"), err
-	}
-
-	p.mu.Lock()
-	if p.activeTr != nil && p.activeTr.TransferID == transferID {
-		p.activeTr.State = "transferring"
-	}
-	p.mu.Unlock()
-	p.notifyState()
-
-	var cumulativeBytes int64
-	filesDone := 0
-	for fid, token := range prepResp.Files {
-		fm := filesMeta[fid]
-		diskPath := filePaths[fid]
+		progMu.Unlock()
 
 		p.mu.Lock()
-		if p.activeTr != nil && p.activeTr.TransferID == transferID {
-			p.activeTr.CurrentFile = fm.FileName
+		if p.activeTr != nil {
+			p.activeTr.State = "transferring"
+			p.activeTr.CurrentFile = file
+			p.activeTr.BytesDone = sum
+			if p.activeTr.BytesTotal > 0 {
+				pct := int((sum * 100) / p.activeTr.BytesTotal)
+				if pct > 100 {
+					pct = 100
+				}
+				p.activeTr.Percent = pct
+			}
+		}
+		now := time.Now()
+		shouldEmit := now.Sub(p.lastProgressAt) >= 200*time.Millisecond || (total > 0 && done >= total)
+		if shouldEmit {
+			p.lastProgressAt = now
 		}
 		p.mu.Unlock()
-		p.notifyState()
-
-		if err := p.uploadSingleFile(ctx, baseURL, prepResp.SessionID, fid, token, diskPath, fm.Size, func(n int64) {
-			p.mu.Lock()
-			if p.activeTr != nil && p.activeTr.TransferID == transferID {
-				p.activeTr.BytesDone = cumulativeBytes + n
-				p.activeTr.Percent = calcPercent(cumulativeBytes+n, totalBytes)
-			}
-			p.mu.Unlock()
+		if shouldEmit {
 			p.notifyState()
-		}); err != nil {
-			log.Printf("send upload %q to %s (%s) failed: %v", fm.FileName, peer.Alias, baseURL, err)
-			// Best-effort remote cancel on abort/failure.
-			go p.sendCancel(baseURL, prepResp.SessionID)
-			state := "error"
-			if errors.Is(ctx.Err(), context.Canceled) {
-				state = "cancelled"
-			}
-			return p.finishOutTransfer(transferID, state, friendlyNetError(err)), err
 		}
-		cumulativeBytes += fm.Size
-		filesDone++
-		p.mu.Lock()
-		if p.activeTr != nil && p.activeTr.TransferID == transferID {
-			p.activeTr.FilesDone = filesDone
-			p.activeTr.BytesDone = cumulativeBytes
-			p.activeTr.Percent = calcPercent(cumulativeBytes, totalBytes)
+	}))
+
+	lcfg := p.buildLocalgoConfig("", 0)
+	proto := lgmodel.ProtocolTypeHTTPS
+	if strings.EqualFold(peer.Protocol, "http") {
+		proto = lgmodel.ProtocolTypeHTTP
+	}
+	device := &lgmodel.Device{
+		IP:          peer.IP,
+		Port:        peer.Port,
+		Protocol:    proto,
+		Alias:       peer.Alias,
+		Fingerprint: strings.ToLower(peer.Fingerprint),
+	}
+
+	err := lgsend.SendToDevice(sendCtx, lcfg, device, paths, lglogging.NewQuiet(), opts...)
+
+	finalTr := ActiveTransfer{
+		TransferID:  trID,
+		Direction:   "out",
+		PeerAlias:   peer.Alias,
+		CurrentFile: specs[len(specs)-1].FileName,
+		FilesTotal:  len(specs),
+		BytesTotal:  totalBytes,
+	}
+	if err != nil {
+		if errors.Is(err, context.Canceled) || sendCtx.Err() != nil {
+			finalTr.State = "cancelled"
+			finalTr.Error = "Transfer cancelled"
+		} else {
+			finalTr.State = "error"
+			finalTr.Error = friendlySendError(err)
 		}
-		p.mu.Unlock()
-		p.notifyState()
-	}
-
-	return p.finishOutTransfer(transferID, "done", ""), nil
-}
-
-func (p *ProtocolEngine) uploadSingleFile(ctx context.Context, baseURL, sessionID, fileID, token, diskPath string, size int64, onBytes func(int64)) error {
-	f, err := os.Open(diskPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	u := fmt.Sprintf("%s/api/localsend/v2/upload?sessionId=%s&fileId=%s&token=%s",
-		baseURL, url.QueryEscape(sessionID), url.QueryEscape(fileID), url.QueryEscape(token))
-
-	pr := &progressReader{r: f, onBytes: onBytes, minInterval: 150 * time.Millisecond}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, pr)
-	if err != nil {
-		return err
-	}
-	req.ContentLength = size
-	req.Header.Set("Content-Type", "application/octet-stream")
-
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("upload HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return nil
-}
-
-func (p *ProtocolEngine) sendCancel(baseURL, sessionID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	u := fmt.Sprintf("%s/api/localsend/v2/cancel?sessionId=%s", baseURL, url.QueryEscape(sessionID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, nil)
-	if err != nil {
-		return
-	}
-	if resp, err := p.httpClient.Do(req); err == nil {
-		_ = resp.Body.Close()
-	}
-}
-
-func (p *ProtocolEngine) finishOutTransfer(transferID, state, errMsg string) ActiveTransfer {
-	p.mu.Lock()
-	var res ActiveTransfer
-	if p.activeTr != nil && p.activeTr.TransferID == transferID {
-		p.activeTr.State = state
-		p.activeTr.Error = errMsg
-		if state == "done" {
-			p.activeTr.Percent = 100
-			p.activeTr.BytesDone = p.activeTr.BytesTotal
-			p.activeTr.FilesDone = p.activeTr.FilesTotal
+		if p.hooks.OnTransferDone != nil {
+			p.hooks.OnTransferDone(finalTr, nil)
 		}
-		res = *p.activeTr
+		return finalTr, errors.New(finalTr.Error)
 	}
-	p.mu.Unlock()
+
+	finalTr.FilesDone = len(specs)
+	finalTr.BytesDone = totalBytes
+	finalTr.Percent = 100
+	finalTr.State = "done"
 	if p.hooks.OnTransferDone != nil {
-		p.hooks.OnTransferDone(res, nil)
+		p.hooks.OnTransferDone(finalTr, nil)
 	}
-	p.notifyState()
-	return res
+	return finalTr, nil
 }
 
-func (p *ProtocolEngine) localInfo() AnnouncePayload {
-	if p.discovery != nil {
-		return p.discovery.LocalInfo(false)
-	}
-	cfg := p.settings.Snapshot()
-	return AnnouncePayload{
-		Alias:       cfg.Alias,
-		Version:     "2.1",
-		DeviceModel: "BMW iDrive",
-		DeviceType:  "headless",
-		Fingerprint: p.identity.Fingerprint,
-		Port:        LocalSendDefaultPort,
-		Protocol:    "https",
-		Download:    false,
+func friendlySendError(err error) string {
+	s := err.Error()
+	switch {
+	case strings.Contains(s, "403") || strings.Contains(strings.ToLower(s), "forbidden"):
+		return "Declined on receiving device"
+	case strings.Contains(s, "409") || strings.Contains(strings.ToLower(s), "conflict"):
+		return "Receiving device is busy with another transfer"
+	case strings.Contains(s, "401") || strings.Contains(s, "PIN required"):
+		return "Receiving device requires a PIN"
+	case strings.Contains(s, "422"):
+		return "File verification failed on receiving device"
+	case strings.Contains(strings.ToLower(s), "cancelled"):
+		return "Transfer cancelled"
+	default:
+		return "Could not reach receiving device"
 	}
 }
 
@@ -1006,92 +820,39 @@ func (p *ProtocolEngine) notifyState() {
 	}
 }
 
-type progressReader struct {
-	r           io.Reader
-	readTotal   int64
-	lastEmit    time.Time
-	minInterval time.Duration
-	onBytes     func(int64)
+func (p *ProtocolEngine) notifyTransferActive(active bool) {
+	if p.hooks.OnTransferActive != nil {
+		p.hooks.OnTransferActive(active)
+	}
 }
 
-func (pr *progressReader) Read(p []byte) (int, error) {
-	n, err := pr.r.Read(p)
-	if n > 0 {
-		pr.readTotal += int64(n)
-		if pr.onBytes != nil && (time.Since(pr.lastEmit) >= pr.minInterval || err == io.EOF) {
-			pr.lastEmit = time.Now()
-			pr.onBytes(pr.readTotal)
+// peerCertFingerprint returns uppercase SHA-256 of the TLS peer certificate if presented (used in tests).
+func peerCertFingerprint(r *http.Request) string {
+	if r == nil || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
+	return strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
 		}
 	}
-	return n, err
+	return ""
 }
 
-func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func peerCertFingerprint(r *http.Request) string {
-	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		return ""
-	}
-	return CertFingerprint(r.TLS.PeerCertificates[0].Raw)
-}
-
-func remoteHost(remoteAddr string) string {
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		return remoteAddr
-	}
-	return host
-}
-
-func calcPercent(done, total int64) int {
-	if total <= 0 {
-		return 100
-	}
-	pct := int((done * 100) / total)
-	if pct < 0 {
+func toInt64(v interface{}) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	default:
 		return 0
 	}
-	if pct > 100 {
-		return 100
-	}
-	return pct
-}
-
-func friendlyNetError(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := err.Error()
-	switch {
-	case strings.Contains(msg, "connection refused"):
-		return "Open LocalSend on your device and try again"
-	case strings.Contains(msg, "context canceled"):
-		return "Transfer cancelled"
-	case strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded"):
-		return "Device did not respond in time"
-	default:
-		return "Could not reach device"
-	}
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		http.Error(w, "encode error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_, _ = w.Write(raw)
 }

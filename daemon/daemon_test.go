@@ -362,7 +362,7 @@ func TestEndToEndTwoWayMTLSAndOnDemandBatteryLifecycle(t *testing.T) {
 	}
 
 	// Register B in A's peer table via real HTTPS mTLS /api/localsend/v2/register.
-	if err := daemonA.discovery.postRegister("https", "127.0.0.1", stB.State.Port); err != nil {
+	if err := daemonA.discovery.ProbePeer("https", "127.0.0.1", stB.State.Port); err != nil {
 		t.Fatalf("mTLS /register A->B failed: %v", err)
 	}
 	peersA := daemonA.discovery.Peers()
@@ -410,6 +410,9 @@ func TestEndToEndTwoWayMTLSAndOnDemandBatteryLifecycle(t *testing.T) {
 	}
 	if len(inboxItems) != 1 {
 		t.Fatalf("expected 1 inbox item on B, got %d", len(inboxItems))
+	}
+	if inboxItems[0].StoredPath == "" {
+		t.Fatalf("expected inbox item StoredPath to be populated")
 	}
 	_, savedDiskPath, err := daemonB.storage.GetPath("inbox", inboxItems[0].ID)
 	if err != nil {
@@ -538,13 +541,16 @@ func TestOutboundMTLSWithMismatchedAcceptableCAs(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/localsend/v2/prepare-upload", func(w http.ResponseWriter, r *http.Request) {
 		gotClientFP = peerCertFingerprint(r)
-		var req LSPrepareUploadReq
+		var req struct {
+			Files map[string]LSFileMeta `json:"files"`
+		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		tokens := map[string]string{}
 		for fid := range req.Files {
 			tokens[fid] = "tok_" + fid
 		}
-		writeJSON(w, http.StatusOK, LSPrepareUploadResp{SessionID: "sess1", Files: tokens})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"sessionId": "sess1", "files": tokens})
 	})
 	mux.HandleFunc("/api/localsend/v2/upload", func(w http.ResponseWriter, r *http.Request) {
 		gotUpload, _ = io.ReadAll(r.Body)
@@ -555,7 +561,7 @@ func TestOutboundMTLSWithMismatchedAcceptableCAs(t *testing.T) {
 	defer srv.Close()
 
 	proto := NewProtocolEngine(id, settings, st, ProtocolHooks{})
-	proto.httpClient.Transport.(*http.Transport).DialContext = mn.DialContext
+	proto.SetDialContext(mn.DialContext)
 
 	filePath := filepath.Join(dir, "hello.txt")
 	want := []byte("hello from bmw mgu")
@@ -667,7 +673,8 @@ func startTestDaemon(t *testing.T, dataDir string, fw Firewall, mn *memNet, port
 		}
 	})
 	// Route HTTPS mTLS client & server through in-memory net.Pipe (runs real TLS 1.3 + HTTP inside sandbox).
-	d.proto.httpClient.Transport.(*http.Transport).DialContext = mn.DialContext
+	d.proto.SetDialContext(mn.DialContext)
+	d.discovery.SetDialContext(mn.DialContext)
 	d.listenTCPFn = func(bindIP net.IP, p int) (net.Listener, int, error) {
 		addr := bindIP.String() + ":" + string([]byte{
 			byte('0' + (p/10000)%10), byte('0' + (p/1000)%10), byte('0' + (p/100)%10), byte('0' + (p/10)%10), byte('0' + p%10),
