@@ -1,0 +1,19 @@
+[Unit]
+Description=mgu-localsend: on-demand LocalSend Wi-Fi file sharing service
+Requires=mgu-localsend.socket
+RequiresMountsFor=/var/opt
+After=local-fs.target mgu-localsend.socket
+
+[Service]
+Slice=standard.slice
+Nice=10
+ExecStart=/var/opt/mgu-localsend/current/mgu-localsend --data-dir /var/opt/mgu-localsend --iface wlan_bridge --port 53317 --idle-exit 30s
+# Belt-and-suspenders cleanup: remove any temporary nftables rules even after SIGKILL/crash.
+ExecStopPost=-/bin/sh /var/opt/mgu-localsend/current/nft-clean.sh
+# Clean idle exit (exit 0) stays stopped until next socket activation; only restart on crash.
+Restart=on-failure
+RestartSec=3
+# Never delay BMW head unit sleep/shutdown (systemd default is 90s).
+TimeoutStopSec=3
+StandardOutput=journal
+StandardError=journal

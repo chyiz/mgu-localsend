@@ -1,0 +1,15 @@
+{
+  "name": "mgu-localsend",
+  "version": "0.1.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "build:daemon": "make -C daemon target",
+    "build:tool": "node scripts/pack_tool.js",
+    "build:app": "python3 vendor/cauliflowermossgrape-idrive7-apps/kit/tools/build.py --stub-sdk localsend",
+    "build": "node scripts/build_all.js",
+    "test:go": "go -C daemon test -v -race ./...",
+    "test:js": "node test/run_tests.js",
+    "test": "npm run test:go && npm run test:js"
+  }
+}

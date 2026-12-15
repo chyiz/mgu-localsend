@@ -1,0 +1,201 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+// PeerIdentity describes the local OAP app (or root process) connected over the Unix socket.
+type PeerIdentity struct {
+	UID   int
+	GID   int
+	PID   int
+	AppID string
+}
+
+// PeerResolver resolves Unix socket peer credentials and enforces file access sandboxing.
+type PeerResolver struct {
+	OAPRoot    string // default /var/opt/public/oap
+	MainAppUID int    // default 12201
+	USBRoot    string // default /media
+}
+
+// Identify reads kernel peer credentials from a UnixConn and maps UID -> OAP AppID.
+func (r *PeerResolver) Identify(conn *net.UnixConn) PeerIdentity {
+	uid, gid, pid, err := getPeerCred(conn)
+	if err != nil {
+		return PeerIdentity{UID: -1, GID: -1, PID: -1, AppID: "unknown"}
+	}
+	p := PeerIdentity{UID: uid, GID: gid, PID: pid}
+	if uid == 0 {
+		p.AppID = "root"
+		return p
+	}
+	p.AppID = r.lookupAppID(uid)
+	if p.AppID == "" {
+		p.AppID = fmt.Sprintf("uid_%d", uid)
+	}
+	return p
+}
+
+// lookupAppID scans MainApp's app registry (/var/opt/public/oap/oap_12201/data/apps/*.json)
+// and uids.txt fallback to resolve numeric UID -> OAP app ID.
+func (r *PeerResolver) lookupAppID(uid int) string {
+	oapRoot := r.OAPRoot
+	if oapRoot == "" {
+		oapRoot = "/var/opt/public/oap"
+	}
+	mgrUID := r.MainAppUID
+	if mgrUID <= 0 {
+		mgrUID = 12201
+	}
+	appsDir := filepath.Join(oapRoot, fmt.Sprintf("oap_%d", mgrUID), "data", "apps")
+	entries, err := os.ReadDir(appsDir)
+	if err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(appsDir, e.Name()))
+			if err != nil {
+				continue
+			}
+			var doc struct {
+				UserID int    `json:"userId"`
+				AppID  string `json:"appId"`
+			}
+			if json.Unmarshal(raw, &doc) == nil && doc.UserID == uid {
+				if doc.AppID != "" {
+					return doc.AppID
+				}
+				return strings.TrimSuffix(e.Name(), ".json")
+			}
+		}
+	}
+	// Fallback: security/uids.txt lines formatted as "<uid>=<appId>"
+	uidsFile := filepath.Join(oapRoot, fmt.Sprintf("oap_%d", mgrUID), "security", "uids.txt")
+	if raw, err := os.ReadFile(uidsFile); err == nil {
+		prefix := strconv.Itoa(uid) + "="
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, prefix) {
+				if name := strings.TrimSpace(strings.TrimPrefix(line, prefix)); name != "" {
+					return name
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// AppDataDir returns the private data directory for a given OAP UID.
+func (r *PeerResolver) AppDataDir(uid int) string {
+	oapRoot := r.OAPRoot
+	if oapRoot == "" {
+		oapRoot = "/var/opt/public/oap"
+	}
+	return filepath.Join(oapRoot, fmt.Sprintf("oap_%d", uid), "data")
+}
+
+// ValidateReadableFile ensures peer is authorized to hand off `requestedPath` to the root daemon.
+// Rules:
+//  1. Resolves all symlinks (EvalSymlinks) to defeat symlink escapes.
+//  2. Must be a regular file (never devices, FIFOs, or directories).
+//  3. Allowed locations:
+//     - If peer.UID == 0 (root / tests): any regular file.
+//     - Inside `/var/opt/public/oap/oap_<peer.UID>/data/`.
+//     - Under `/tmp` or `/dev/shm` ONLY when owned by `peer.UID`.
+//     - Under USB root (`/media/<label>/...`) when `allowUSB` is true.
+func (r *PeerResolver) ValidateReadableFile(peer PeerIdentity, requestedPath string, allowUSB bool) (string, os.FileInfo, error) {
+	if strings.TrimSpace(requestedPath) == "" {
+		return "", nil, fmt.Errorf("empty file path")
+	}
+	abs, err := filepath.Abs(requestedPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("invalid path: %w", err)
+	}
+	realPath, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", nil, fmt.Errorf("file not found: %w", err)
+	}
+	info, err := os.Stat(realPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("stat file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("not a regular file")
+	}
+
+	if peer.UID == 0 {
+		return realPath, info, nil
+	}
+
+	// Check 1: caller's own OAP data dir
+	appData := r.AppDataDir(peer.UID)
+	if realAppData, err := filepath.EvalSymlinks(appData); err == nil {
+		if pathWithinDir(realPath, realAppData) {
+			return realPath, info, nil
+		}
+	} else if pathWithinDir(realPath, appData) {
+		return realPath, info, nil
+	}
+
+	// Check 2: file in /tmp or /dev/shm owned by caller's UID
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) == peer.UID {
+		for _, tmpRoot := range []string{"/tmp", "/dev/shm"} {
+			if realTmp, err := filepath.EvalSymlinks(tmpRoot); err == nil && pathWithinDir(realPath, realTmp) {
+				return realPath, info, nil
+			}
+		}
+	}
+
+	// Check 3: USB drive under USBRoot (read-only)
+	if allowUSB {
+		usbRoot := r.USBRoot
+		if usbRoot == "" {
+			usbRoot = "/media"
+		}
+		if realUSB, err := filepath.EvalSymlinks(usbRoot); err == nil && pathWithinDir(realPath, realUSB) {
+			return realPath, info, nil
+		}
+	}
+
+	return "", nil, fmt.Errorf("permission denied: file outside app sandbox")
+}
+
+// ValidateClaimDest validates a relative destination path inside the caller's own OAP data dir.
+func (r *PeerResolver) ValidateClaimDest(peer PeerIdentity, destRelPath string) (string, error) {
+	if peer.UID < 0 {
+		return "", fmt.Errorf("unknown peer uid")
+	}
+	cleanRel := filepath.Clean(strings.TrimLeft(strings.TrimSpace(destRelPath), "/"))
+	if cleanRel == "." || cleanRel == "" || strings.HasPrefix(cleanRel, "..") || filepath.IsAbs(cleanRel) {
+		return "", fmt.Errorf("invalid destination path")
+	}
+	appData := r.AppDataDir(peer.UID)
+	if realAppData, err := filepath.EvalSymlinks(appData); err == nil {
+		appData = realAppData
+	}
+	target := filepath.Join(appData, cleanRel)
+	if !pathWithinDir(target, appData) {
+		return "", fmt.Errorf("destination escapes app data directory")
+	}
+	return target, nil
+}
+
+func pathWithinDir(candidate, dir string) bool {
+	rel, err := filepath.Rel(dir, candidate)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return false
+	}
+	return true
+}

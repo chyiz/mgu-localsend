@@ -1,0 +1,30 @@
+{
+  "id": "mgu-localsend",
+  "kind": "tool",
+  "version": "0.1.0",
+  "title": "LocalSend Service",
+  "description": "On-demand local Wi-Fi file sharing service for BMW iDrive (zero standby battery drain)",
+  "mguProvides": "localsend",
+  "mguHmi": ["ID7", "ID8"],
+  "optional": true,
+  "uninstallable": true,
+  "requires": { "mgu-deploy": "0.6.9" },
+  "build": ["make", "target"],
+  "files": [
+    { "path": "mgu-localsend", "from": "build/target/mgu-localsend", "mode": "0755" },
+    { "path": "nft-clean.sh", "from": "nft-clean.sh", "mode": "0755" },
+    { "path": "check.js", "from": "check.js", "mode": "0644" },
+    { "path": "mgu_localsend_client.js", "from": "../client/mgu_localsend_client.js", "mode": "0644" }
+  ],
+  "units": [
+    { "name": "mgu-localsend.socket", "from": "systemd/mgu-localsend.socket" },
+    { "name": "mgu-localsend.service", "from": "systemd/mgu-localsend.service" }
+  ],
+  "enable": [
+    { "unit": "mgu-localsend.socket", "target": "sockets.target" }
+  ],
+  "recmgr": ["mgu-localsend"],
+  "crashNames": ["mgu-localsend"],
+  "restart": ["mgu-localsend.service"],
+  "check": ["check.js"]
+}
