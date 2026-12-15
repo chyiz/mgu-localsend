@@ -142,6 +142,18 @@ async function run() {
     assert.strictEqual(mockStream.destroyed, true);
     ok('LocalSendClient RPCs, state updates, push events, error handling, and close');
 
+    // 5. daemon/check.js accepts both idle and active ping replies cleanly.
+    var checkMod = require('../daemon/check');
+    var idleRes = checkMod.validatePingReply({ ok: true, version: '0.2.0', state: { active: false } });
+    assert.strictEqual(idleRes.ok, true);
+    assert.ok(/idle/.test(idleRes.message));
+    var activeRes = checkMod.validatePingReply({ ok: true, version: '0.2.0', state: { active: true } });
+    assert.strictEqual(activeRes.ok, true);
+    assert.ok(/active/.test(activeRes.message));
+    var badRes = checkMod.validatePingReply({ ok: false, error: 'boom' });
+    assert.strictEqual(badRes.ok, false);
+    ok('daemon/check.js accepts both idle and active ping states');
+
     console.log('test_client.js: ' + passed + ' passed');
 }
 
