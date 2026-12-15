@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const DaemonVersion = "0.1.0"
+const DaemonVersion = "0.2.0"
 
 // Daemon coordinates on-demand LocalSend sessions, firewall rules, storage, and Unix socket IPC.
 type Daemon struct {

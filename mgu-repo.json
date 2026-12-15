@@ -5,8 +5,8 @@
       "id": "mgu-localsend",
       "kind": "tool",
       "path": "daemon",
-      "title": "LocalSend Service",
-      "description": "On-demand local Wi-Fi file sharing service for BMW iDrive (zero standby battery drain)",
+      "title": "MGU LocalSend Service",
+      "description": "Unofficial on-demand LocalSend v2.2 Wi-Fi file sharing service for BMW iDrive (zero standby battery drain)",
       "mguProvides": "localsend",
       "optional": true,
       "uninstallable": true,
@@ -20,7 +20,7 @@
       "icon": "icon.png",
       "mguHmi": ["ID7"],
       "requires": {
-        "mgu-localsend": "0.1.0"
+        "mgu-localsend": "0.2.0"
       },
       "uninstallable": true,
       "title": "MGU LocalSend",
