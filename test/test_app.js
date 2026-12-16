@@ -4,7 +4,11 @@
  */
 var assert = require('assert');
 var EventEmitter = require('events');
+var fs = require('fs');
+var os = require('os');
+var path = require('path');
 var LocalSendUIController = require('../apps/localsend/ui_controller').LocalSendUIController;
+var createToolbarIconSetter = require('../apps/localsend/toolbar_icon').createToolbarIconSetter;
 
 function flushMicrotasks() {
     return new Promise(function (resolve) { setImmediate(resolve); });
@@ -15,6 +19,11 @@ function createMockUI() {
     var texts = {};
     var rows = {};
     var vis = {};
+    var tbIcons = {
+        TB_RECEIVE: 'tab_receive_active.png',
+        TB_SEND: 'tab_send.png',
+        TB_SETTINGS: 'tab_settings.png'
+    };
     var openScreens = { MAIN: true };
     var opened = [];
     var closed = [];
@@ -24,6 +33,7 @@ function createMockUI() {
         texts: texts,
         rows: rows,
         vis: vis,
+        tbIcons: tbIcons,
         opened: opened,
         closed: closed,
         onClick: function (name, fn) { handlers[name] = fn; },
@@ -33,6 +43,7 @@ function createMockUI() {
             return Promise.resolve();
         },
         visible: function (name, on) { vis[name] = !!on; return Promise.resolve(); },
+        toolbarIcon: function (name, icon) { tbIcons[name] = icon; return Promise.resolve(); },
         open: function (name) { openScreens[name] = true; opened.push(name); return Promise.resolve(); },
         close: function (name) { openScreens[name] = false; closed.push(name); return Promise.resolve(); },
         isVisible: function (name) { return !!openScreens[name]; },
@@ -197,16 +208,13 @@ async function run() {
     var ctrl = new LocalSendUIController({ ui: ui, client: client, version: '0.2.0' });
     ctrl.init();
 
-    // 1. Disconnected state renders clean non-focusable status and zero jargon
+    // 1. Disconnected state renders clean non-focusable status and fixed 3-button toolbar
     await flushMicrotasks();
     assert.strictEqual(ui.texts.RCV_STATUS, 'Service unavailable');
-    assert.strictEqual(ui.vis.TB_RECEIVE_ON, true);
-    assert.strictEqual(ui.vis.TB_RECEIVE_OFF, false);
-    assert.strictEqual(ui.vis.TB_SEND_ON, false);
-    assert.strictEqual(ui.vis.TB_SEND_OFF, true);
-    assert.strictEqual(ui.vis.TB_SETTINGS_ON, false);
-    assert.strictEqual(ui.vis.TB_SETTINGS_OFF, true);
-    ok('disconnected state renders helpful guidance with Receive toolbar highlighted');
+    assert.strictEqual(ui.tbIcons.TB_RECEIVE, 'tab_receive_active.png');
+    assert.strictEqual(ui.tbIcons.TB_SEND, 'tab_send.png');
+    assert.strictEqual(ui.tbIcons.TB_SETTINGS, 'tab_settings.png');
+    ok('disconnected state renders helpful guidance with Receive toolbar active');
 
     // 2. Connected default state: Receive Offline by default, Start Receiving / Stop Receiving toggle
     client.pushState();
@@ -274,14 +282,13 @@ async function run() {
     assert.strictEqual(ui.rows.BTN_DET_DELETE.Text1stRow, 'Confirm Delete File');
     assert.strictEqual(client.inbox.length, 2);
 
-    // Send to Device pre-selects this file and switches to Send tab
+    // Send to Device pre-selects this file and switches to Send tab in-place
     await ui.click('BTN_DET_SEND');
     await flushMicrotasks();
     assert.strictEqual(ctrl.activeTab, 'send');
-    assert.strictEqual(ui.vis.TB_SEND_ON, true);
-    assert.strictEqual(ui.vis.TB_SEND_OFF, false);
-    assert.strictEqual(ui.vis.TB_RECEIVE_ON, false);
-    assert.strictEqual(ui.vis.TB_RECEIVE_OFF, true);
+    assert.strictEqual(ui.tbIcons.TB_RECEIVE, 'tab_receive.png');
+    assert.strictEqual(ui.tbIcons.TB_SEND, 'tab_send_active.png');
+    assert.strictEqual(ui.tbIcons.TB_SETTINGS, 'tab_settings.png');
     assert.ok(/Selected: trip_route\.gpx/.test(ui.texts.SND_SELECTED));
     ok('Received Files opens File Details showing storage location, USB copy, 2-tap delete, and Send handoff');
 
@@ -312,20 +319,23 @@ async function run() {
     ok('Send tab supports App Files picker, USB folder browsing, and sending to nearby devices');
 
     // 6. Leaving Send tab when Receive is off tears down oneshot discovery lease
-    await ui.click('TB_RECEIVE_OFF');
+    await ui.click('TB_RECEIVE');
     await ui.click('BTN_TOGGLE_RCV'); // stop Receive so it's offline
     assert.strictEqual(client.state.active, false);
-    await ui.click('TB_SEND_OFF'); // auto-starts oneshot discovery
+    await ui.click('TB_SEND'); // auto-starts oneshot discovery
     assert.strictEqual(client.calls[client.calls.length - 1][0], 'startSharing');
     assert.strictEqual(client.calls[client.calls.length - 1][2], 'oneshot');
-    await ui.click('TB_SETTINGS_OFF'); // leaving Send stops oneshot lease cleanly
+    await ui.click('TB_SETTINGS'); // leaving Send stops oneshot lease cleanly
     await flushMicrotasks();
     assert.strictEqual(client.calls[client.calls.length - 1][0], 'stopSharing');
     ok('Send tab auto-manages short oneshot discovery lease with zero standby drain');
 
     // 7. Settings tab: Car Name, Auto-Off Timer, Auto-Accept, Trusted Devices, Clear Storage, and scrollable About screen
-    assert.strictEqual(ui.vis.TB_SETTINGS_ON, true);
-    assert.strictEqual(ui.vis.TB_SETTINGS_OFF, false);
+    assert.strictEqual(ui.tbIcons.TB_RECEIVE, 'tab_receive.png');
+    assert.strictEqual(ui.tbIcons.TB_SEND, 'tab_send.png');
+    assert.strictEqual(ui.tbIcons.TB_SETTINGS, 'tab_settings_active.png');
+    // Toolbar button Visible must NEVER be toggled (prevents BMW toolBar from reordering tabs)
+    assert.strictEqual(Object.keys(ui.vis).some(function (k) { return k.indexOf('TB_') === 0; }), false);
     await ui.click('SET_NAME');
     assert.ok(/Silver Mango/.test(ui.rows.SET_NAME.Text2ndRow));
     await ui.click('SET_TIMER');
@@ -370,12 +380,80 @@ async function run() {
     ok('End-User-First copy audit passed across all normal screens');
 
     // 9. Vehicle sleep stops active sharing immediately
-    await ui.click('TB_RECEIVE_OFF');
+    await ui.click('TB_RECEIVE');
     await ui.click('BTN_TOGGLE_RCV');
     assert.strictEqual(client.state.active, true);
     ctrl.onVehicleSleep();
     assert.strictEqual(client.calls[client.calls.length - 1][0], 'stopSharing');
     ok('onVehicleSleep stops active sharing immediately');
+
+    // 10. toolbar_icon.js updates ToolbarIcon in-place via static ResourceId or dynamic ResourceBundle handles
+    var tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mgu-tb-icon-test-'));
+    try {
+        var resDir = path.join(tmpRoot, 'res');
+        var ramDir = path.join(tmpRoot, 'ram');
+        fs.mkdirSync(resDir, { recursive: true });
+        fs.writeFileSync(path.join(resDir, 'tab_send_active.png'), Buffer.from('PNGDATA'));
+        fs.writeFileSync(path.join(resDir, 'tab_receive.png'), Buffer.from('PNGDATA2'));
+
+        var setCalls = [];
+        var created = [];
+        var destroyed = [];
+        var handles = { 'tab_receive.png': 101 };
+        var failRamOnce = true;
+
+        var fakeRb = {
+            getResourceHandle: function (k) { return handles[k]; },
+            createResourceHandles: function (arr) {
+                var p = arr[0];
+                if (failRamOnce && p.indexOf(ramDir) === 0) {
+                    failRamOnce = false;
+                    return Promise.reject(new Error('RESOURCE_ERROR'));
+                }
+                created.push(p);
+                handles[p] = 200 + created.length;
+                return Promise.resolve();
+            },
+            destroyResourceHandles: function (arr) {
+                destroyed.push(arr[0]);
+                return Promise.resolve();
+            }
+        };
+        var fakeComp = {
+            getResourceBundle: function () { return fakeRb; },
+            setValue: function (cell, val, type) {
+                setCalls.push([cell, val, type]);
+                return Promise.resolve();
+            }
+        };
+        var setter = createToolbarIconSetter({
+            ui: { comp: function () { return fakeComp; } },
+            rhmiResDir: resDir,
+            tmpDir: ramDir,
+            runTag: 't1'
+        });
+
+        // Static handle exists -> uses ResourceId
+        await setter.setIcon('TB_RECEIVE', 'tab_receive.png');
+        assert.deepStrictEqual(setCalls[0], ['ToolbarIcon', 'tab_receive.png', 'ResourceId']);
+
+        // Unregistered file -> RAM rejected -> retries in resDir -> caches handle -> uses Asset
+        await setter.setIcon('TB_SEND', 'tab_send_active.png');
+        assert.strictEqual(created.length, 1);
+        assert.ok(created[0].indexOf(resDir) === 0);
+        assert.deepStrictEqual(setCalls[1], ['ToolbarIcon', 201, 'Asset']);
+
+        // Second call uses cached dynamic handle without recreating
+        await setter.setIcon('TB_SEND', 'tab_send_active.png');
+        assert.strictEqual(created.length, 1);
+        assert.deepStrictEqual(setCalls[2], ['ToolbarIcon', 201, 'Asset']);
+
+        setter.dispose();
+        assert.strictEqual(destroyed.length, 1);
+        ok('toolbar_icon.js handles static ResourceId, dynamic Asset fallback, caching, and cleanup');
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
 
     console.log('test_app.js: ' + passed + ' passed');
 }

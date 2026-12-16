@@ -10,6 +10,7 @@
 var mgu = require('./kit/mgu');
 var LocalSendClient = require('./mgu_localsend_client').LocalSendClient;
 var LocalSendUIController = require('./ui_controller').LocalSendUIController;
+var createToolbarIconSetter = require('./toolbar_icon').createToolbarIconSetter;
 
 var SLEEP_MAP = {
     PARKEN_BN_NIO: 1,
@@ -37,11 +38,18 @@ mgu.run({
             reconnectMs: 3000
         });
 
+        var tbIcons = createToolbarIconSetter({
+            ui: ui,
+            dataDir: ctx.dataDir,
+            log: log
+        });
+
         var ctrl = new LocalSendUIController({
             ui: ui,
             client: client,
             log: log,
-            version: (ctx.spec && ctx.spec.version) || '0.2.1'
+            version: (ctx.spec && ctx.spec.version) || '0.2.1',
+            setToolbarIcon: tbIcons.setIcon
         });
 
         ctrl.init();
@@ -73,6 +81,7 @@ mgu.run({
                 clearInterval(tick);
                 try { if (vcSub && typeof vcSub.stop === 'function') vcSub.stop(); } catch (e) {}
                 try { ctrl.onVehicleSleep(); } catch (e) {}
+                try { tbIcons.dispose(); } catch (e) {}
                 try { client.close(); } catch (e) {}
             }
         };

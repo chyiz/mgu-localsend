@@ -76,12 +76,9 @@
       "kind": "toolBar",
       "parentState": "MAIN",
       "toolbarItems": [
-        { "name": "TB_RECEIVE_ON", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Receive", "icon": "tab_receive_active.png", "visible": 1 },
-        { "name": "TB_RECEIVE_OFF", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Receive", "icon": "tab_receive.png", "visible": 0 },
-        { "name": "TB_SEND_ON", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Send", "icon": "tab_send_active.png", "visible": 0 },
-        { "name": "TB_SEND_OFF", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Send", "icon": "tab_send.png", "visible": 1 },
-        { "name": "TB_SETTINGS_ON", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Settings", "icon": "tab_settings_active.png", "visible": 0 },
-        { "name": "TB_SETTINGS_OFF", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Settings", "icon": "tab_settings.png", "visible": 1 }
+        { "name": "TB_RECEIVE", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Receive", "icon": "tab_receive_active.png", "visible": 1 },
+        { "name": "TB_SEND", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Send", "icon": "tab_send.png", "visible": 1 },
+        { "name": "TB_SETTINGS", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Settings", "icon": "tab_settings.png", "visible": 1 }
       ]
     },
     {

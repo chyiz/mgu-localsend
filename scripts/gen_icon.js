@@ -2,8 +2,8 @@
 /**
  * Generates flat, minimalist 2D icons for MGU LocalSend (zero dependencies, pure Node zlib):
  *   - apps/localsend/icon.png (140x140 transparent canvas with 108x108 curved rounded-square badge)
- *   - apps/localsend/toolbar_icons/tab_{receive,send,settings}.png (63x54 inactive toolbar icons)
- *   - apps/localsend/toolbar_icons/tab_{receive,send,settings}_active.png (63x54 pill-highlighted active icons)
+ *   - apps/localsend/toolbar_icons/tab_{receive,send,settings}.png (63x54 muted outline inactive icons)
+ *   - apps/localsend/toolbar_icons/tab_{receive,send,settings}_active.png (63x54 BMW Ice-Blue glowing active icons)
  */
 var fs = require('fs');
 var path = require('path');
@@ -152,62 +152,85 @@ function generateAppIcon() {
     });
 }
 
-function receiveGlyphHit(x, y) {
-    var d = Math.min(
-        distSegment(x, y, 31.5, 12, 31.5, 30.5),
-        distSegment(x, y, 23.5, 23, 31.5, 31),
-        distSegment(x, y, 39.5, 23, 31.5, 31),
-        distSegment(x, y, 18, 32.5, 18, 40),
-        distSegment(x, y, 18, 40, 45, 40),
-        distSegment(x, y, 45, 40, 45, 32.5)
-    );
-    return d <= 2.3;
+function cross2(ax, ay, bx, by, px, py) {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
 }
 
-function sendGlyphHit(x, y) {
-    var d = Math.min(
-        distSegment(x, y, 16, 25, 47, 13),
-        distSegment(x, y, 47, 13, 35, 41),
-        distSegment(x, y, 35, 41, 28, 30),
-        distSegment(x, y, 28, 30, 16, 25),
-        distSegment(x, y, 28, 30, 45, 15)
-    );
-    return d <= 2.15;
+function inTri(px, py, ax, ay, bx, by, cx, cy) {
+    var d1 = cross2(ax, ay, bx, by, px, py);
+    var d2 = cross2(bx, by, cx, cy, px, py);
+    var d3 = cross2(cx, cy, ax, ay, px, py);
+    return !(((d1 < 0) || (d2 < 0) || (d3 < 0)) && ((d1 > 0) || (d2 > 0) || (d3 > 0)));
 }
 
-function settingsGlyphHit(x, y) {
+function receiveGlyphDist(x, y, active) {
+    var d = Math.min(
+        distSegment(x, y, 31.5, 11.0, 31.5, 29.5),
+        distSegment(x, y, 22.8, 21.2, 31.5, 30.2),
+        distSegment(x, y, 40.2, 21.2, 31.5, 30.2),
+        distSegment(x, y, 16.5, 31.5, 16.5, 40.5),
+        distSegment(x, y, 16.5, 40.5, 46.5, 40.5),
+        distSegment(x, y, 46.5, 40.5, 46.5, 31.5)
+    );
+    if (active) {
+        if (inTri(x, y, 23.4, 21.2, 39.6, 21.2, 31.5, 30.8)) return -1;
+        return d - 2.65;
+    }
+    return d - 2.15;
+}
+
+function sendGlyphDist(x, y, active) {
+    var d = Math.min(
+        distSegment(x, y, 14.5, 25.5, 48.0, 12.5),
+        distSegment(x, y, 48.0, 12.5, 35.5, 41.5),
+        distSegment(x, y, 35.5, 41.5, 28.0, 30.5),
+        distSegment(x, y, 28.0, 30.5, 14.5, 25.5),
+        distSegment(x, y, 28.0, 30.5, 45.5, 14.5)
+    );
+    if (active) {
+        var inside = inTri(x, y, 14.5, 25.5, 48.0, 12.5, 28.0, 30.5) ||
+                     inTri(x, y, 48.0, 12.5, 35.5, 41.5, 28.0, 30.5);
+        var fold = distSegment(x, y, 27.0, 31.0, 42.5, 16.5);
+        if (inside && fold > 2.3) return -1;
+        if (inside && fold <= 2.3) return 2.3 - fold;
+        return d - 1.5;
+    }
+    return d - 2.05;
+}
+
+function settingsGlyphDist(x, y, active) {
     var cx = x - 31.5;
-    var cy = y - 27;
+    var cy = y - 27.0;
     var dist = Math.sqrt(cx * cx + cy * cy);
-    if (Math.abs(dist - 8.0) <= 2.35) return true;
+    var minD = active
+        ? Math.max(dist - 10.6, 4.9 - dist)
+        : Math.abs(dist - 8.2) - 2.15;
     for (var i = 0; i < 6; i++) {
         var ang = (i * Math.PI) / 3;
-        var ax = Math.cos(ang) * 10.0, ay = Math.sin(ang) * 10.0;
-        var bx = Math.cos(ang) * 14.5, by = Math.sin(ang) * 14.5;
-        if (distSegment(cx, cy, ax, ay, bx, by) <= 2.8) return true;
+        var ax = Math.cos(ang) * 9.3, ay = Math.sin(ang) * 9.3;
+        var bx = Math.cos(ang) * 14.8, by = Math.sin(ang) * 14.8;
+        var td = distSegment(cx, cy, ax, ay, bx, by) - (active ? 3.2 : 2.55);
+        if (td < minD) minD = td;
     }
-    return false;
+    return minD;
 }
 
-// 2. BMW Toolbar Icons (63x54):
-//    Inactive: crisp muted silver-white glyph on transparent background.
-//    Active:   vibrant LocalSend-teal rounded pill highlight with pure-white glyph inside.
-function generateToolbarIcon(glyphFn, active) {
+// 2. BMW Toolbar Icons (63x54, pure transparent background — no background box):
+//    Inactive: muted cool silver-grey outline glyph (#8A94A2 @ 78%).
+//    Active:   bold filled BMW Ice-Blue glyph (#4CC6FF) with a subtle soft cyan glow.
+function generateToolbarIcon(distFn, active) {
     var clear = [0, 0, 0, 0];
-    var inactiveFg = [206, 216, 226, 1];
-    var activeFg = [255, 255, 255, 1];
-    var pillBg = [26, 168, 154, 1];
-    var pillRim = [68, 224, 206, 1];
+    var inactiveFg = [138, 148, 162, 0.78];
+    var activeFg = [76, 198, 255, 1.0];
 
     return renderSupersampled(63, 54, function (x, y) {
-        if (glyphFn(x, y)) {
+        var d = distFn(x, y, active);
+        if (d <= 0) {
             return active ? activeFg : inactiveFg;
         }
-        if (active) {
-            var d = sdRoundedBox(x - 31.5, y - 27, 29, 23, 11.5);
-            if (d <= 0) {
-                return d > -1.5 ? pillRim : pillBg;
-            }
+        if (active && d < 6.0) {
+            var ga = Math.pow(1 - d / 6.0, 2.3) * 0.28;
+            return [56, 180, 255, ga];
         }
         return clear;
     });
@@ -219,12 +242,12 @@ fs.mkdirSync(resDir, { recursive: true });
 
 var outputs = [
     [path.join(appDir, 'icon.png'), generateAppIcon()],
-    [path.join(resDir, 'tab_receive.png'), generateToolbarIcon(receiveGlyphHit, false)],
-    [path.join(resDir, 'tab_receive_active.png'), generateToolbarIcon(receiveGlyphHit, true)],
-    [path.join(resDir, 'tab_send.png'), generateToolbarIcon(sendGlyphHit, false)],
-    [path.join(resDir, 'tab_send_active.png'), generateToolbarIcon(sendGlyphHit, true)],
-    [path.join(resDir, 'tab_settings.png'), generateToolbarIcon(settingsGlyphHit, false)],
-    [path.join(resDir, 'tab_settings_active.png'), generateToolbarIcon(settingsGlyphHit, true)]
+    [path.join(resDir, 'tab_receive.png'), generateToolbarIcon(receiveGlyphDist, false)],
+    [path.join(resDir, 'tab_receive_active.png'), generateToolbarIcon(receiveGlyphDist, true)],
+    [path.join(resDir, 'tab_send.png'), generateToolbarIcon(sendGlyphDist, false)],
+    [path.join(resDir, 'tab_send_active.png'), generateToolbarIcon(sendGlyphDist, true)],
+    [path.join(resDir, 'tab_settings.png'), generateToolbarIcon(settingsGlyphDist, false)],
+    [path.join(resDir, 'tab_settings_active.png'), generateToolbarIcon(settingsGlyphDist, true)]
 ];
 
 outputs.forEach(function (pair) {

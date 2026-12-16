@@ -67,6 +67,13 @@ function LocalSendUIController(opts) {
     this.client = opts.client;
     this.log = opts.log || { info: function () {}, warn: function () {}, error: function () {} };
     this.appVersion = (opts && opts.version) || '0.2.1';
+    this.setToolbarIcon = (opts && opts.setToolbarIcon) || null;
+    // Matches initial static icons declared in app.json MAIN_TOOLBAR
+    this.toolbarIcons = {
+        TB_RECEIVE: 'tab_receive_active.png',
+        TB_SEND: 'tab_send.png',
+        TB_SETTINGS: 'tab_settings.png'
+    };
 
     this.connected = false;
     this.state = null;
@@ -112,13 +119,10 @@ LocalSendUIController.prototype.init = function () {
     var self = this;
     var ui = this.ui;
 
-    // Left/side BMW toolbar tabs (Receive / Send / Settings — highlighted pill buttons, no checkboxes)
-    ui.onClick('TB_RECEIVE_ON', function () { return self.switchTab('receive'); });
-    ui.onClick('TB_RECEIVE_OFF', function () { return self.switchTab('receive'); });
-    ui.onClick('TB_SEND_ON', function () { return self.switchTab('send'); });
-    ui.onClick('TB_SEND_OFF', function () { return self.switchTab('send'); });
-    ui.onClick('TB_SETTINGS_ON', function () { return self.switchTab('settings'); });
-    ui.onClick('TB_SETTINGS_OFF', function () { return self.switchTab('settings'); });
+    // Side BMW toolbar tabs (3 fixed buttons — never hidden/reordered)
+    ui.onClick('TB_RECEIVE', function () { return self.switchTab('receive'); });
+    ui.onClick('TB_SEND', function () { return self.switchTab('send'); });
+    ui.onClick('TB_SETTINGS', function () { return self.switchTab('settings'); });
 
     // Receive tab actions
     ui.onClick('BTN_TOGGLE_RCV', function () { return self.onToggleReceive(); });
@@ -245,22 +249,26 @@ LocalSendUIController.prototype.init = function () {
 };
 
 LocalSendUIController.prototype.syncToolbarSelection = function () {
-    var ui = this.ui;
+    var self = this;
     var tab = this.activeTab;
-    // Show the newly active/inactive variant first before hiding its twin so
-    // the toolbar stays stable with 3 visible buttons at all times.
-    var pairs = [
-        ['receive', 'TB_RECEIVE_ON', 'TB_RECEIVE_OFF'],
-        ['send', 'TB_SEND_ON', 'TB_SEND_OFF'],
-        ['settings', 'TB_SETTINGS_ON', 'TB_SETTINGS_OFF']
+    // Update ToolbarIcon in-place on the 3 fixed buttons without ever toggling Visible,
+    // so BMW's toolBar never reorders Send / Settings.
+    var desired = [
+        ['TB_RECEIVE', tab === 'receive' ? 'tab_receive_active.png' : 'tab_receive.png'],
+        ['TB_SEND', tab === 'send' ? 'tab_send_active.png' : 'tab_send.png'],
+        ['TB_SETTINGS', tab === 'settings' ? 'tab_settings_active.png' : 'tab_settings.png']
     ];
-    pairs.forEach(function (p) {
-        var isOn = tab === p[0];
-        var showName = isOn ? p[1] : p[2];
-        var hideName = isOn ? p[2] : p[1];
-        Promise.resolve(ui.visible(showName, true)).then(function () {
-            return ui.visible(hideName, false);
-        }).catch(function () {});
+    var setter = this.setToolbarIcon || (this.ui && typeof this.ui.toolbarIcon === 'function'
+        ? function (name, icon) { return self.ui.toolbarIcon(name, icon); }
+        : null);
+    desired.forEach(function (pair) {
+        var name = pair[0];
+        var icon = pair[1];
+        if (self.toolbarIcons[name] === icon) return;
+        self.toolbarIcons[name] = icon;
+        if (setter) {
+            Promise.resolve(setter(name, icon)).catch(function () {});
+        }
     });
 };
 
