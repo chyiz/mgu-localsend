@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with mgu-kit submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: daemon/go.mod
+
+      - name: Run Go & JS tests, package build, and ES2017 check
+        run: |
+          go -C daemon test -v -race ./...
+          node test/run_tests.js
+          python3 scripts/build_app.py --omit-sdk localsend
+          node vendor/mgu-kit/tools/check_es2017.js apps/localsend/*.js dist/localsend/source/javascript/kit/*.js
+          node scripts/pack_tool.js

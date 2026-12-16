@@ -8,7 +8,8 @@ var fs = require('fs');
 var os = require('os');
 var path = require('path');
 var LocalSendUIController = require('../apps/localsend/ui_controller').LocalSendUIController;
-var createToolbarIconSetter = require('../apps/localsend/toolbar_icon').createToolbarIconSetter;
+var KIT_DIR = path.resolve(process.env.MGU_KIT_DIR || path.join(__dirname, '..', 'vendor', 'mgu-kit'));
+var createToolbarIconSetter = require(path.join(KIT_DIR, 'runtime', 'toolbar_icon')).createToolbarIconSetter;
 
 function flushMicrotasks() {
     return new Promise(function (resolve) { setImmediate(resolve); });

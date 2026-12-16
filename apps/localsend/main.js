@@ -10,7 +10,7 @@
 var mgu = require('./kit/mgu');
 var LocalSendClient = require('./mgu_localsend_client').LocalSendClient;
 var LocalSendUIController = require('./ui_controller').LocalSendUIController;
-var createToolbarIconSetter = require('./toolbar_icon').createToolbarIconSetter;
+var createToolbarIconSetter = require('./kit/toolbar_icon').createToolbarIconSetter;
 
 var SLEEP_MAP = {
     PARKEN_BN_NIO: 1,
@@ -39,6 +39,7 @@ mgu.run({
         });
 
         var tbIcons = createToolbarIconSetter({
+            appId: 'localsend',
             ui: ui,
             dataDir: ctx.dataDir,
             log: log

@@ -27,9 +27,12 @@
       "description": "Unofficial LocalSend-compatible two-way wireless file sharing between your phone or laptop and BMW iDrive over car Wi-Fi",
       "build": {
         "python": "scripts/build_app.py",
-        "args": ["{id}"],
-        "sdk": "oap-sdk",
-        "output": "dist/{id}@{version}.tgz"
+        "args": ["--omit-sdk", "{id}"],
+        "output": "dist/{id}@{version}.tgz",
+        "shared": [
+          "vendor/mgu-kit",
+          "LICENSE"
+        ]
       }
     }
   ]

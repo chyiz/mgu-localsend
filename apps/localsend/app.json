@@ -20,6 +20,7 @@
   "loggingId": "OA7L",
   "iconGlyph": "LS",
   "mguHmi": ["ID7"],
+  "kitModules": ["toolbar_icon"],
   "requires": {
     "mgu-localsend": "0.2.0"
   },
