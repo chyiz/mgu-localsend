@@ -81,19 +81,29 @@ type DaemonState struct {
 	USBDrives         []USBDrive       `json:"usbDrives"`
 }
 
+// IPCFileSpec describes one file entry in a multi-file send_multiple_files request.
+type IPCFileSpec struct {
+	Path     string `json:"path"`
+	Title    string `json:"title,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+}
+
+const maxSendBatchFiles = 64
+
 // IPCRequest is one newline-delimited JSON command from an OAP app.
 type IPCRequest struct {
-	RID         string `json:"rid,omitempty"`
-	Op          string `json:"op"`
-	DurationSec int    `json:"durationSec,omitempty"`
-	Mode        string `json:"mode,omitempty"` // "window" (default) or "oneshot"
-	TransferID  string `json:"transferId,omitempty"`
-	Accept      bool   `json:"accept,omitempty"`
-	PeerID      string `json:"peerId,omitempty"`
-	Path        string `json:"path,omitempty"`
-	Title       string `json:"title,omitempty"`
-	MimeType    string `json:"mimeType,omitempty"`
-	FileID      string `json:"fileId,omitempty"`
+	RID         string        `json:"rid,omitempty"`
+	Op          string        `json:"op"`
+	DurationSec int           `json:"durationSec,omitempty"`
+	Mode        string        `json:"mode,omitempty"` // "window" (default) or "oneshot"
+	TransferID  string        `json:"transferId,omitempty"`
+	Accept      bool          `json:"accept,omitempty"`
+	PeerID      string        `json:"peerId,omitempty"`
+	Path        string        `json:"path,omitempty"`
+	Title       string        `json:"title,omitempty"`
+	MimeType    string        `json:"mimeType,omitempty"`
+	Files       []IPCFileSpec `json:"files,omitempty"`
+	FileID      string        `json:"fileId,omitempty"`
 	Drive       string `json:"drive,omitempty"`
 	RelPath     string `json:"relPath,omitempty"`
 	Ext         string `json:"ext,omitempty"`
@@ -546,6 +556,35 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		}
 		return d.handleSend(c, req.PeerID, []SendSpec{{Path: realPath, FileName: name, MimeType: req.MimeType}})
 
+	case "send_multiple_files":
+		if len(req.Files) == 0 {
+			return IPCResponse{OK: false, Error: "no files selected"}
+		}
+		if len(req.Files) > maxSendBatchFiles {
+			return IPCResponse{OK: false, Error: fmt.Sprintf("too many files in one transfer (max %d)", maxSendBatchFiles)}
+		}
+		specs := make([]SendSpec, 0, len(req.Files))
+		seen := make(map[string]struct{}, len(req.Files))
+		for _, f := range req.Files {
+			realPath, _, err := d.resolver.ValidateReadableFile(c.peer, f.Path, true)
+			if err != nil {
+				return IPCResponse{OK: false, Error: err.Error()}
+			}
+			if _, dup := seen[realPath]; dup {
+				continue
+			}
+			seen[realPath] = struct{}{}
+			name := f.Title
+			if name == "" {
+				name = filepath.Base(realPath)
+			}
+			specs = append(specs, SendSpec{Path: realPath, FileName: name, MimeType: f.MimeType})
+		}
+		if len(specs) == 0 {
+			return IPCResponse{OK: false, Error: "no files selected"}
+		}
+		return d.handleSend(c, req.PeerID, specs)
+
 	case "send_outbox":
 		item, fullPath, err := d.storage.GetPath("outbox", req.FileID)
 		if err != nil {
@@ -615,7 +654,11 @@ func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCRe
 	if !wasActive {
 		// Auto-activate a short one-shot lease and tear down right after sending.
 		oneshotLeaseID = "send_" + randomID(4)
-		if err := d.acquireOneshotLease(c, oneshotLeaseID, 90*time.Second); err != nil {
+		leaseDur := 90 * time.Second
+		if len(specs) > 1 {
+			leaseDur = 600 * time.Second
+		}
+		if err := d.acquireOneshotLease(c, oneshotLeaseID, leaseDur); err != nil {
 			return IPCResponse{OK: false, Error: err.Error()}
 		}
 		// Give discovery a brief moment to locate peers if none known yet.

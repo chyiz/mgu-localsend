@@ -287,6 +287,20 @@ class LocalSendClient extends EventEmitter {
             mimeType: meta.mimeType || ''
         });
     }
+    sendMultipleFiles(peerId, files) {
+        var list = Array.isArray(files) ? files.map(function (f) {
+            if (typeof f === 'string') return { path: f, title: '', mimeType: '' };
+            return {
+                path: (f && f.path) || '',
+                title: (f && f.title) || '',
+                mimeType: (f && f.mimeType) || ''
+            };
+        }) : [];
+        return this.request('send_multiple_files', {
+            peerId: peerId || '',
+            files: list
+        });
+    }
     sendOutbox(peerId, fileId) {
         return this.request('send_outbox', { peerId: peerId || '', fileId: fileId });
     }
@@ -398,6 +412,22 @@ function quickSend(filePath, meta, opts) {
     }, opts);
 }
 
+function quickSendMultiple(files, meta, opts) {
+    meta = meta || {};
+    var list = Array.isArray(files) ? files.map(function (f) {
+        if (typeof f === 'string') return { path: f, title: '', mimeType: '' };
+        return {
+            path: (f && f.path) || '',
+            title: (f && f.title) || '',
+            mimeType: (f && f.mimeType) || ''
+        };
+    }) : [];
+    return oneShot('send_multiple_files', {
+        peerId: meta.peerId || '',
+        files: list
+    }, opts);
+}
+
 module.exports = {
     DEFAULT_SOCK: DEFAULT_SOCK,
     LocalSendClient: LocalSendClient,
@@ -406,5 +436,6 @@ module.exports = {
     enqueueOutbox: enqueueOutbox,
     listInbox: listInbox,
     claimInboxFile: claimInboxFile,
-    quickSend: quickSend
+    quickSend: quickSend,
+    quickSendMultiple: quickSendMultiple
 };

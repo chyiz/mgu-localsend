@@ -107,6 +107,14 @@ async function run() {
                 if (req.op === 'delete_inbox') {
                     return { type: 'reply', rid: req.rid, ok: false, error: 'file not found' };
                 }
+                if (req.op === 'send_multiple_files') {
+                    assert.strictEqual(req.peerId, 'PEER1');
+                    assert.strictEqual(req.files.length, 2);
+                    assert.strictEqual(req.files[0].path, '/tmp/a.mp4');
+                    assert.strictEqual(req.files[0].title, 'Clip1.mp4');
+                    assert.strictEqual(req.files[1].path, '/tmp/b.mp4');
+                    return { type: 'reply', rid: req.rid, ok: true };
+                }
                 return { type: 'reply', rid: req.rid, ok: true };
             });
             return mockStream;
@@ -126,6 +134,12 @@ async function run() {
 
     var nameResp = await c.newRandomName();
     assert.strictEqual(nameResp.state.alias, 'Calm Cedar');
+
+    var batchResp = await c.sendMultipleFiles('PEER1', [
+        { path: '/tmp/a.mp4', title: 'Clip1.mp4', mimeType: 'video/mp4' },
+        '/tmp/b.mp4'
+    ]);
+    assert.strictEqual(batchResp.ok, true);
 
     mockStream.pushEvent({ type: 'transfer_done', ok: true, transfer: { direction: 'in', state: 'done' } });
     assert.strictEqual(transferEvents.length, 1);

@@ -588,6 +588,133 @@ func TestOutboundMTLSWithMismatchedAcceptableCAs(t *testing.T) {
 	}
 }
 
+func TestSendMultipleFilesIPCAndSandboxValidation(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	fwA := &spyFirewall{}
+	fwB := &spyFirewall{}
+	mn := newMemNet()
+
+	daemonA, cleanupA := startTestDaemon(t, dirA, fwA, mn, 54011, 5*time.Second, nil)
+	defer cleanupA()
+	daemonB, cleanupB := startTestDaemon(t, dirB, fwB, mn, 54012, 5*time.Second, nil)
+	defer cleanupB()
+
+	connA := newTestRPCClientAs(t, daemonA, PeerIdentity{
+		UID:   12302,
+		GID:   12302,
+		PID:   os.Getpid(),
+		AppID: "oap_12302",
+	})
+	defer connA.Close()
+	connB := newTestRPCClient(t, daemonB)
+	defer connB.Close()
+
+	stA := connA.call(t, IPCRequest{Op: "start_sharing", DurationSec: 180})
+	stB := connB.call(t, IPCRequest{Op: "start_sharing", DurationSec: 180})
+	if !stA.OK || !stB.OK {
+		t.Fatalf("start_sharing failed: A=%+v B=%+v", stA, stB)
+	}
+	if err := daemonA.discovery.ProbePeer("https", "127.0.0.1", stB.State.Port); err != nil {
+		t.Fatalf("ProbePeer A->B failed: %v", err)
+	}
+	peersA := daemonA.discovery.Peers()
+	if len(peersA) != 1 {
+		t.Fatalf("expected 1 peer on A, got %+v", peersA)
+	}
+
+	// Empty file list must be rejected.
+	if r := connA.call(t, IPCRequest{Op: "send_multiple_files", PeerID: peersA[0].ID}); r.OK {
+		t.Fatalf("expected empty send_multiple_files to fail")
+	}
+
+	// Prepare two valid files inside app A's data dir and one forbidden path in another app's dir.
+	appDataA := filepath.Join(dirA, "oap", "oap_12302", "data")
+	otherAppData := filepath.Join(dirA, "oap", "oap_99999", "data")
+	_ = os.MkdirAll(appDataA, 0o755)
+	_ = os.MkdirAll(otherAppData, 0o755)
+	f1 := filepath.Join(appDataA, "clip1.mp4")
+	f2 := filepath.Join(appDataA, "clip2.mp4")
+	forbidden := filepath.Join(otherAppData, "secret.txt")
+	d1 := []byte("clip-one-payload-data")
+	d2 := []byte("clip-two-payload-data-longer")
+	_ = os.WriteFile(f1, d1, 0o644)
+	_ = os.WriteFile(f2, d2, 0o644)
+	_ = os.WriteFile(forbidden, []byte("secret"), 0o644)
+
+	// Sandbox check: a batch containing any disallowed path must be rejected cleanly.
+	if r := connA.call(t, IPCRequest{
+		Op:     "send_multiple_files",
+		PeerID: peersA[0].ID,
+		Files: []IPCFileSpec{
+			{Path: f1, Title: "DriveRecorder_1.mp4", MimeType: "video/mp4"},
+			{Path: forbidden, Title: "secret.txt"},
+		},
+	}); r.OK {
+		t.Fatalf("expected sandbox violation in send_multiple_files to be rejected")
+	}
+
+	// Valid multi-file batch -> ONE incoming prompt on B with TotalFiles == 2.
+	if r := connA.call(t, IPCRequest{
+		Op:     "send_multiple_files",
+		PeerID: peersA[0].ID,
+		Files: []IPCFileSpec{
+			{Path: f1, Title: "DriveRecorder_1.mp4", MimeType: "video/mp4"},
+			{Path: f2, Title: "DriveRecorder_2.mp4", MimeType: "video/mp4"},
+		},
+	}); !r.OK {
+		t.Fatalf("send_multiple_files failed: %+v", r)
+	}
+
+	var pendingID string
+	var totalFiles int
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		sb := connB.call(t, IPCRequest{Op: "state"})
+		if sb.State != nil && sb.State.PendingIncoming != nil {
+			pendingID = sb.State.PendingIncoming.TransferID
+			totalFiles = sb.State.PendingIncoming.TotalFiles
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if pendingID == "" || totalFiles != 2 {
+		t.Fatalf("expected 1 incoming prompt with TotalFiles=2, got id=%q totalFiles=%d", pendingID, totalFiles)
+	}
+
+	// Single Accept on B receives BOTH files cleanly with exact renamed titles and bytes.
+	if r := connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendingID, Accept: true}); !r.OK {
+		t.Fatalf("respond_incoming accept failed: %+v", r)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		lr := connB.call(t, IPCRequest{Op: "list_inbox"})
+		if len(lr.Items) == 2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	lr := connB.call(t, IPCRequest{Op: "list_inbox"})
+	if len(lr.Items) != 2 {
+		t.Fatalf("expected 2 received files in B inbox, got %d", len(lr.Items))
+	}
+	gotByName := map[string][]byte{}
+	for _, it := range lr.Items {
+		_, diskPath, err := daemonB.storage.GetPath("inbox", it.ID)
+		if err != nil {
+			t.Fatalf("GetPath inbox %s: %v", it.ID, err)
+		}
+		raw, _ := os.ReadFile(diskPath)
+		gotByName[it.FileName] = raw
+	}
+	if !bytes.Equal(gotByName["DriveRecorder_1.mp4"], d1) || !bytes.Equal(gotByName["DriveRecorder_2.mp4"], d2) {
+		t.Fatalf("received batch contents mismatch: got keys=%v", gotByName)
+	}
+
+	connA.call(t, IPCRequest{Op: "stop_sharing"})
+	connB.call(t, IPCRequest{Op: "stop_sharing"})
+}
+
 type memListener struct {
 	addr   net.Addr
 	ch     chan net.Conn
@@ -695,8 +822,13 @@ type testRPCClient struct {
 
 func newTestRPCClient(t *testing.T, d *Daemon) *testRPCClient {
 	t.Helper()
+	return newTestRPCClientAs(t, d, PeerIdentity{UID: 0, GID: 0, PID: os.Getpid(), AppID: "root"})
+}
+
+func newTestRPCClientAs(t *testing.T, d *Daemon, peer PeerIdentity) *testRPCClient {
+	t.Helper()
 	clientEnd, serverEnd := net.Pipe()
-	go d.ServeConn(serverEnd, PeerIdentity{UID: 0, GID: 0, PID: os.Getpid(), AppID: "root"})
+	go d.ServeConn(serverEnd, peer)
 	return &testRPCClient{conn: clientEnd, rd: bufio.NewReaderSize(clientEnd, 64*1024)}
 }
 

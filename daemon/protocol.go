@@ -716,19 +716,25 @@ func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []S
 
 	var progMu sync.Mutex
 	fileBytes := map[string]int64{}
+	doneFiles := map[string]bool{}
 	opts = append(opts, lgsend.WithProgress(func(file string, done, total int64) {
 		progMu.Lock()
 		fileBytes[file] = done
+		if total > 0 && done >= total {
+			doneFiles[file] = true
+		}
 		var sum int64
 		for _, v := range fileBytes {
 			sum += v
 		}
+		completedCount := len(doneFiles)
 		progMu.Unlock()
 
 		p.mu.Lock()
 		if p.activeTr != nil {
 			p.activeTr.State = "transferring"
 			p.activeTr.CurrentFile = file
+			p.activeTr.FilesDone = completedCount
 			p.activeTr.BytesDone = sum
 			if p.activeTr.BytesTotal > 0 {
 				pct := int((sum * 100) / p.activeTr.BytesTotal)
