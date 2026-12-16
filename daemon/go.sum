@@ -40,8 +40,8 @@ github.com/charmbracelet/x/termios v0.1.1 h1:o3Q2bT8eqzGnGPOYheoYS8eEleT5ZVNYNy8
 github.com/charmbracelet/x/termios v0.1.1/go.mod h1:rB7fnv1TgOPOyyKRJ9o+AsTU/vK5WHJ2ivHeut/Pcwo=
 github.com/charmbracelet/x/xpty v0.1.2 h1:Pqmu4TEJ8KeA9uSkISKMU3f+C1F6OGBn8ABuGlqCbtI=
 github.com/charmbracelet/x/xpty v0.1.2/go.mod h1:XK2Z0id5rtLWcpeNiMYBccNNBrP2IJnzHI0Lq13Xzq4=
-github.com/chyiz/localgo v0.7.1-0.20261215225602-151f2a766982 h1:3CdbuERcq39FD5GFvC0mpumuZqh0nevan/EpQwmEWMA=
-github.com/chyiz/localgo v0.7.1-0.20261215225602-151f2a766982/go.mod h1:sgWprEYYhS6mGCUagNkbV6d16axhCZYvACvLdarZsRM=
+github.com/chyiz/localgo v0.7.1-0.20261216010153-08777fae11d8 h1:Hcr98/Q3GAGyYUwen71Go8iycutPiNjQbTmsBm+cu5w=
+github.com/chyiz/localgo v0.7.1-0.20261216010153-08777fae11d8/go.mod h1:sgWprEYYhS6mGCUagNkbV6d16axhCZYvACvLdarZsRM=
 github.com/clipperhouse/displaywidth v0.9.0 h1:Qb4KOhYwRiN3viMv1v/3cTBlz3AcAZX3+y9OLhMtAtA=
 github.com/clipperhouse/displaywidth v0.9.0/go.mod h1:aCAAqTlh4GIVkhQnJpbL0T/WfcrJXHcj8C0yjYcjOZA=
 github.com/clipperhouse/stringish v0.1.1 h1:+NSqMOr3GR6k1FdRhhnXrLfztGzuG+VuFDfatpWHKCs=
