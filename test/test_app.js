@@ -6,12 +6,15 @@ var assert = require('assert');
 var EventEmitter = require('events');
 var LocalSendUIController = require('../apps/localsend/ui_controller').LocalSendUIController;
 
+function flushMicrotasks() {
+    return new Promise(function (resolve) { setImmediate(resolve); });
+}
+
 function createMockUI() {
     var handlers = {};
     var texts = {};
     var rows = {};
     var vis = {};
-    var tbSelected = {};
     var openScreens = { MAIN: true };
     var opened = [];
     var closed = [];
@@ -21,17 +24,8 @@ function createMockUI() {
         texts: texts,
         rows: rows,
         vis: vis,
-        tbSelected: tbSelected,
         opened: opened,
         closed: closed,
-        comp: function (name) {
-            return {
-                setSelected: function (v) {
-                    tbSelected[name] = !!v;
-                    return Promise.resolve();
-                }
-            };
-        },
         onClick: function (name, fn) { handlers[name] = fn; },
         text: function (name, val) { texts[name] = String(val); return Promise.resolve(); },
         cells: function (name, row, obj) {
@@ -204,11 +198,15 @@ async function run() {
     ctrl.init();
 
     // 1. Disconnected state renders clean non-focusable status and zero jargon
+    await flushMicrotasks();
     assert.strictEqual(ui.texts.RCV_STATUS, 'Service unavailable');
-    assert.strictEqual(ui.tbSelected.TB_RECEIVE, true);
-    assert.strictEqual(ui.tbSelected.TB_SEND, false);
-    assert.strictEqual(ui.tbSelected.TB_SETTINGS, false);
-    ok('disconnected state renders helpful guidance with Receive toolbar active');
+    assert.strictEqual(ui.vis.TB_RECEIVE_ON, true);
+    assert.strictEqual(ui.vis.TB_RECEIVE_OFF, false);
+    assert.strictEqual(ui.vis.TB_SEND_ON, false);
+    assert.strictEqual(ui.vis.TB_SEND_OFF, true);
+    assert.strictEqual(ui.vis.TB_SETTINGS_ON, false);
+    assert.strictEqual(ui.vis.TB_SETTINGS_OFF, true);
+    ok('disconnected state renders helpful guidance with Receive toolbar highlighted');
 
     // 2. Connected default state: Receive Offline by default, Start Receiving / Stop Receiving toggle
     client.pushState();
@@ -227,7 +225,7 @@ async function run() {
     assert.ok(/Discoverable/.test(ui.texts.RCV_STATUS));
     ok('Receive starts Offline by default and toggles Start Receiving / Stop Receiving');
 
-    // 3. Incoming transfer auto-opens native BMW modal popup (INCOMING_POPUP) and shows toast on done
+    // 3. Incoming transfer auto-opens native BMW modal popup (INCOMING_POPUP) and shows STATUS_POPUP on done
     client.pushState({
         pendingIncoming: {
             transferId: 'tr_99',
@@ -237,6 +235,7 @@ async function run() {
             files: [{ fileName: 'trip_route.gpx' }, { fileName: 'dash_clip.mp4' }]
         }
     });
+    await flushMicrotasks();
     assert.strictEqual(ui.opened[ui.opened.length - 1], 'INCOMING_POPUP');
     assert.ok(/Clean Lemon/.test(ui.texts.POP_BODY));
     assert.ok(/trip_route\.gpx/.test(ui.texts.POP_BODY));
@@ -248,9 +247,13 @@ async function run() {
         transfer: { direction: 'in', state: 'done', currentFile: 'trip_route.gpx', filesDone: 1 },
         items: [client.inbox[0]]
     });
-    assert.strictEqual(ui.opened[ui.opened.length - 1], 'TOAST_OVERLAY');
-    assert.ok(/Saved trip_route\.gpx/.test(ui.texts.TOAST_TEXT));
-    ok('incoming transfer opens native LT_State_PopupSmall modal and displays completion toast');
+    await flushMicrotasks();
+    assert.strictEqual(ui.opened[ui.opened.length - 1], 'STATUS_POPUP');
+    assert.strictEqual(ui.texts.ST_POP_TITLE, 'File Received');
+    assert.ok(/Saved trip_route\.gpx/.test(ui.texts.ST_POP_BODY));
+    await ui.click('BTN_ST_POP_OK');
+    assert.strictEqual(ui.closed[ui.closed.length - 1], 'STATUS_POPUP');
+    ok('incoming transfer opens native LT_State_PopupSmall modal and displays populated STATUS_POPUP on completion');
 
     // 4. Received Files -> clicking file opens File Details page showing storage path + Copy to USB + Send to Device + 2-tap Delete
     await ui.click('BTN_RECEIVED_FILES');
@@ -273,8 +276,12 @@ async function run() {
 
     // Send to Device pre-selects this file and switches to Send tab
     await ui.click('BTN_DET_SEND');
+    await flushMicrotasks();
     assert.strictEqual(ctrl.activeTab, 'send');
-    assert.strictEqual(ui.tbSelected.TB_SEND, true);
+    assert.strictEqual(ui.vis.TB_SEND_ON, true);
+    assert.strictEqual(ui.vis.TB_SEND_OFF, false);
+    assert.strictEqual(ui.vis.TB_RECEIVE_ON, false);
+    assert.strictEqual(ui.vis.TB_RECEIVE_OFF, true);
     assert.ok(/Selected: trip_route\.gpx/.test(ui.texts.SND_SELECTED));
     ok('Received Files opens File Details showing storage location, USB copy, 2-tap delete, and Send handoff');
 
@@ -305,18 +312,20 @@ async function run() {
     ok('Send tab supports App Files picker, USB folder browsing, and sending to nearby devices');
 
     // 6. Leaving Send tab when Receive is off tears down oneshot discovery lease
-    await ui.click('TB_RECEIVE');
+    await ui.click('TB_RECEIVE_OFF');
     await ui.click('BTN_TOGGLE_RCV'); // stop Receive so it's offline
     assert.strictEqual(client.state.active, false);
-    await ui.click('TB_SEND'); // auto-starts oneshot discovery
+    await ui.click('TB_SEND_OFF'); // auto-starts oneshot discovery
     assert.strictEqual(client.calls[client.calls.length - 1][0], 'startSharing');
     assert.strictEqual(client.calls[client.calls.length - 1][2], 'oneshot');
-    await ui.click('TB_SETTINGS'); // leaving Send stops oneshot lease cleanly
+    await ui.click('TB_SETTINGS_OFF'); // leaving Send stops oneshot lease cleanly
+    await flushMicrotasks();
     assert.strictEqual(client.calls[client.calls.length - 1][0], 'stopSharing');
     ok('Send tab auto-manages short oneshot discovery lease with zero standby drain');
 
-    // 7. Settings tab: Car Name, Auto-Off Timer, Auto-Accept, Trusted Devices, Clear Storage, and About screen
-    assert.strictEqual(ui.tbSelected.TB_SETTINGS, true);
+    // 7. Settings tab: Car Name, Auto-Off Timer, Auto-Accept, Trusted Devices, Clear Storage, and scrollable About screen
+    assert.strictEqual(ui.vis.TB_SETTINGS_ON, true);
+    assert.strictEqual(ui.vis.TB_SETTINGS_OFF, false);
     await ui.click('SET_NAME');
     assert.ok(/Silver Mango/.test(ui.rows.SET_NAME.Text2ndRow));
     await ui.click('SET_TIMER');
@@ -333,13 +342,14 @@ async function run() {
 
     await ui.click('SET_ABOUT');
     assert.strictEqual(ui.opened[ui.opened.length - 1], 'ABOUT');
-    assert.strictEqual(ui.texts.ABT_VERSION, 'App Version: 0.2.0');
-    assert.strictEqual(ui.texts.ABT_PROTOCOL, 'LocalSend Protocol: v2.2');
-    assert.ok(/Unofficial/.test(ui.texts.ABT_NOTICE));
-    assert.ok(/localgo/.test(ui.texts.ABT_CRED_LOCALGO));
-    assert.ok(/idrive7-apps/.test(ui.texts.ABT_CRED_KIT));
-    assert.ok(/Apache-2\.0/.test(ui.texts.ABT_CRED_PROTO));
-    ok('Settings controls and About screen (version, protocol v2.2, open-source credits) work');
+    assert.ok(/Version 0\.2\.0/.test(ui.texts.ABT_BODY));
+    assert.ok(/LocalSend Protocol: v2\.2/.test(ui.texts.ABT_BODY));
+    assert.ok(/Unofficial/.test(ui.texts.ABT_BODY));
+    assert.ok(/localgo/.test(ui.texts.ABT_BODY));
+    assert.ok(/idrive7-apps/.test(ui.texts.ABT_BODY));
+    assert.ok(/Apache-2\.0/.test(ui.texts.ABT_BODY));
+    assert.ok(/github\.com\/chyiz\/mgu-localsend/.test(ui.texts.ABT_BODY));
+    ok('Settings controls and scrollable About screen (version, protocol v2.2, open-source credits) work');
 
     // 8. End-User-First UI Copy Audit across all normal operational screens
     var normalTexts = [];
@@ -360,7 +370,7 @@ async function run() {
     ok('End-User-First copy audit passed across all normal screens');
 
     // 9. Vehicle sleep stops active sharing immediately
-    await ui.click('TB_RECEIVE');
+    await ui.click('TB_RECEIVE_OFF');
     await ui.click('BTN_TOGGLE_RCV');
     assert.strictEqual(client.state.active, true);
     ctrl.onVehicleSleep();

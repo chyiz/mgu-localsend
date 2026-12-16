@@ -3,9 +3,9 @@
  * ui_controller.js - Design 1 native BMW iDrive 7 split-screen controller for MGU LocalSend.
  *
  * Layout:
- *   - MAIN (LT_State_Wide_Player) + MAIN_TOOLBAR (native left vertical control rail: Receive / Send / Settings)
+ *   - MAIN (LT_State_Wide_Player) + MAIN_TOOLBAR (native vertical control rail: Receive / Send / Settings)
  *   - INCOMING_POPUP (LT_State_PopupSmall) for modal Accept / Decline on incoming transfers
- *   - TOAST_OVERLAY (LT_State_Overlay) for brief completion feedback
+ *   - STATUS_POPUP (LT_State_PopupSmall) for completion feedback with OK button + auto-close
  *   - LT_State_Wide drill-down screens: RECEIVED_FILES, FILE_DETAILS, PICK_APP_FILES,
  *     PICK_USB_FILES, TRUSTED_DEVICES, ABOUT
  *
@@ -81,9 +81,10 @@ function LocalSendUIController(opts) {
     this.sendNoticeUntil = 0;
     this.detailStatus = '';
 
-    // Pending incoming popup tracking
+    // Pending incoming popup & status popup tracking
     this.lastPromptedTransferId = null;
     this.popupOpen = false;
+    this.statusPopupTimer = null;
 
     // Send selection: { source: 'outbox'|'inbox'|'usb', id?, drive?, relPath?, name, size, sourceLabel }
     this.sendSelection = null;
@@ -111,17 +112,20 @@ LocalSendUIController.prototype.init = function () {
     var self = this;
     var ui = this.ui;
 
-    // Left vertical BMW toolbar tabs (Receive / Send / Settings)
-    ui.onClick('TB_RECEIVE', function () { return self.switchTab('receive'); });
-    ui.onClick('TB_SEND', function () { return self.switchTab('send'); });
-    ui.onClick('TB_SETTINGS', function () { return self.switchTab('settings'); });
+    // Left/side BMW toolbar tabs (Receive / Send / Settings — highlighted pill buttons, no checkboxes)
+    ui.onClick('TB_RECEIVE_ON', function () { return self.switchTab('receive'); });
+    ui.onClick('TB_RECEIVE_OFF', function () { return self.switchTab('receive'); });
+    ui.onClick('TB_SEND_ON', function () { return self.switchTab('send'); });
+    ui.onClick('TB_SEND_OFF', function () { return self.switchTab('send'); });
+    ui.onClick('TB_SETTINGS_ON', function () { return self.switchTab('settings'); });
+    ui.onClick('TB_SETTINGS_OFF', function () { return self.switchTab('settings'); });
 
     // Receive tab actions
     ui.onClick('BTN_TOGGLE_RCV', function () { return self.onToggleReceive(); });
     ui.onClick('BTN_OPEN_INCOMING', function () {
         if (self.state && self.state.pendingIncoming) {
             self.popupOpen = true;
-            return ui.open('INCOMING_POPUP');
+            return self.renderIncomingPopup().then(function () { return ui.open('INCOMING_POPUP'); });
         }
     });
     ui.onClick('BTN_CANCEL_RCV', function () { return self.onCancelTransfer(); });
@@ -130,6 +134,9 @@ LocalSendUIController.prototype.init = function () {
     // Incoming Transfer native BMW modal popup
     ui.onClick('BTN_POP_ACCEPT', function () { return self.onRespondIncoming(true); });
     ui.onClick('BTN_POP_DECLINE', function () { return self.onRespondIncoming(false); });
+
+    // Completion / Status native BMW popup
+    ui.onClick('BTN_ST_POP_OK', function () { return self.closeStatusPopup(); });
 
     // Send tab actions
     ui.onClick('BTN_PICK_APP', function () { return self.openAppPicker(); });
@@ -237,28 +244,24 @@ LocalSendUIController.prototype.init = function () {
     this.render();
 };
 
-LocalSendUIController.prototype.setToolbarSelected = function (compName, selected) {
-    if (!this.ui || typeof this.ui.comp !== 'function') return;
-    var c = this.ui.comp(compName);
-    if (!c) return;
-    if (typeof c.setSelected === 'function') {
-        Promise.resolve(c.setSelected(!!selected)).catch(function () {});
-    } else if (typeof c.setValue === 'function') {
-        Promise.resolve(c.setValue('Checked', !!selected, 'Bool')).catch(function () {});
-    }
-};
-
 LocalSendUIController.prototype.syncToolbarSelection = function () {
-    var self = this;
-    var apply = function () {
-        self.setToolbarSelected('TB_RECEIVE', self.activeTab === 'receive');
-        self.setToolbarSelected('TB_SEND', self.activeTab === 'send');
-        self.setToolbarSelected('TB_SETTINGS', self.activeTab === 'settings');
-    };
-    apply();
-    // ToolBarCheckBox auto-toggles on click in BMW's oap-sdk; re-assert on next tick so
-    // clicking the already-active tab keeps it highlighted.
-    setImmediate(apply);
+    var ui = this.ui;
+    var tab = this.activeTab;
+    // Show the newly active/inactive variant first before hiding its twin so
+    // the toolbar stays stable with 3 visible buttons at all times.
+    var pairs = [
+        ['receive', 'TB_RECEIVE_ON', 'TB_RECEIVE_OFF'],
+        ['send', 'TB_SEND_ON', 'TB_SEND_OFF'],
+        ['settings', 'TB_SETTINGS_ON', 'TB_SETTINGS_OFF']
+    ];
+    pairs.forEach(function (p) {
+        var isOn = tab === p[0];
+        var showName = isOn ? p[1] : p[2];
+        var hideName = isOn ? p[2] : p[1];
+        Promise.resolve(ui.visible(showName, true)).then(function () {
+            return ui.visible(hideName, false);
+        }).catch(function () {});
+    });
 };
 
 LocalSendUIController.prototype.switchTab = function (tab) {
@@ -315,10 +318,36 @@ LocalSendUIController.prototype.refreshListsForSend = function () {
     }).catch(function () {});
 };
 
-LocalSendUIController.prototype.showToast = function (msg) {
-    if (!msg) return;
-    this.ui.text('TOAST_TEXT', msg);
-    this.ui.open('TOAST_OVERLAY');
+LocalSendUIController.prototype.closeStatusPopup = function () {
+    if (this.statusPopupTimer) {
+        clearTimeout(this.statusPopupTimer);
+        this.statusPopupTimer = null;
+    }
+    return this.ui.close('STATUS_POPUP');
+};
+
+LocalSendUIController.prototype.showStatusPopup = function (title, msg) {
+    var self = this;
+    if (!msg || this.popupOpen) return Promise.resolve();
+    if (this.statusPopupTimer) {
+        clearTimeout(this.statusPopupTimer);
+        this.statusPopupTimer = null;
+    }
+    return Promise.all([
+        this.ui.text('ST_POP_TITLE', title || 'Transfer Complete'),
+        this.ui.text('ST_POP_BODY', msg),
+        this.ui.text('BTN_ST_POP_OK', 'OK')
+    ]).then(function () {
+        return self.ui.open('STATUS_POPUP');
+    }).then(function () {
+        self.statusPopupTimer = setTimeout(function () {
+            self.statusPopupTimer = null;
+            self.ui.close('STATUS_POPUP');
+        }, 4000);
+        if (self.statusPopupTimer && self.statusPopupTimer.unref) {
+            self.statusPopupTimer.unref();
+        }
+    }).catch(function () {});
 };
 
 LocalSendUIController.prototype.setReceiveNotice = function (msg) {
@@ -349,12 +378,15 @@ LocalSendUIController.prototype.isConfirmArmed = function (key) {
 };
 
 LocalSendUIController.prototype.handleIncomingStateChange = function (st) {
+    var self = this;
     var pend = st && st.pendingIncoming;
     if (pend && pend.transferId && pend.transferId !== this.lastPromptedTransferId) {
         this.lastPromptedTransferId = pend.transferId;
-        this.renderIncomingPopup();
+        this.closeStatusPopup();
         this.popupOpen = true;
-        this.ui.open('INCOMING_POPUP');
+        this.renderIncomingPopup().then(function () {
+            if (self.popupOpen) return self.ui.open('INCOMING_POPUP');
+        }).catch(function () {});
     } else if (!pend && this.popupOpen) {
         this.popupOpen = false;
         this.lastPromptedTransferId = null;
@@ -373,7 +405,7 @@ LocalSendUIController.prototype.handleTransferDone = function (ev) {
                 ? 'Saved ' + (tr.currentFile || 'file') + ' to Received Files'
                 : 'Saved ' + count + ' files to Received Files';
             this.setReceiveNotice(msg);
-            this.showToast(msg);
+            this.showStatusPopup('File Received', msg);
             this.client.listInbox().then(function (r) {
                 self.inboxItems = (r && r.items) || [];
                 self.render();
@@ -385,7 +417,7 @@ LocalSendUIController.prototype.handleTransferDone = function (ev) {
         if (tr.state === 'done') {
             var okMsg = 'Sent ' + (tr.currentFile || 'file') + ' to ' + (tr.peerAlias || 'device');
             this.setSendNotice(okMsg);
-            this.showToast(okMsg);
+            this.showStatusPopup('File Sent', okMsg);
         } else if (tr.state === 'cancelled') {
             this.setSendNotice('Transfer cancelled');
         } else if (tr.error) {
@@ -591,7 +623,7 @@ LocalSendUIController.prototype.onCopyDetailToUSB = function () {
     return this.client.exportInboxToUSB(item.id, drive).then(function (r) {
         var dest = (r && r.destPath) ? r.destPath : (drive + '/LocalSend/' + item.fileName);
         self.detailStatus = 'Copied to ' + dest;
-        self.showToast('Copied ' + item.fileName + ' to USB drive');
+        self.showStatusPopup('Copied to USB Drive', 'Saved ' + item.fileName + ' to ' + drive + '/LocalSend');
         self.renderFileDetails();
     }).catch(function (err) {
         self.detailStatus = friendlyError(err);
@@ -822,19 +854,25 @@ LocalSendUIController.prototype.onClearAllStorage = function () {
         if (self.sendSelection && self.sendSelection.source !== 'usb') {
             self.sendSelection = null;
         }
-        self.showToast('Cleared all saved files');
+        self.showStatusPopup('Storage Cleared', 'All received and queued files have been removed.');
         self.render();
     }).catch(function () {});
 };
 
 LocalSendUIController.prototype.openAbout = function () {
-    this.renderAbout();
-    return this.ui.open('ABOUT');
+    var self = this;
+    return Promise.resolve(this.renderAbout()).then(function () {
+        return self.ui.open('ABOUT');
+    });
 };
 
 LocalSendUIController.prototype.onVehicleSleep = function () {
     this.receiveExplicitActive = false;
     this.sendDiscoveryLease = false;
+    if (this.statusPopupTimer) {
+        clearTimeout(this.statusPopupTimer);
+        this.statusPopupTimer = null;
+    }
     if (this.connected && this.state && this.state.active) {
         this.client.stopSharing().catch(function () {});
     }
@@ -1081,7 +1119,7 @@ LocalSendUIController.prototype.renderMain = function () {
 
 LocalSendUIController.prototype.renderIncomingPopup = function () {
     var pend = this.state && this.state.pendingIncoming;
-    if (!pend) return;
+    if (!pend) return Promise.resolve();
     var files = pend.files || [];
     var names = files.slice(0, 2).map(function (f) { return f.fileName; }).join(', ');
     if (files.length > 2) names += ' +' + (files.length - 2) + ' more';
@@ -1089,10 +1127,12 @@ LocalSendUIController.prototype.renderIncomingPopup = function () {
     var body = (pend.senderAlias || 'A nearby device') + ' wants to send ' +
         count + (count === 1 ? ' file' : ' files') + ' (' + formatBytes(pend.totalBytes) + ')' +
         (names ? ': ' + names : '');
-    this.ui.text('POP_TITLE', 'Incoming Transfer');
-    this.ui.text('POP_BODY', body);
-    this.ui.text('BTN_POP_ACCEPT', 'Accept Transfer');
-    this.ui.text('BTN_POP_DECLINE', 'Decline');
+    return Promise.all([
+        this.ui.text('POP_TITLE', 'Incoming Transfer'),
+        this.ui.text('POP_BODY', body),
+        this.ui.text('BTN_POP_ACCEPT', 'Accept Transfer'),
+        this.ui.text('BTN_POP_DECLINE', 'Decline')
+    ]);
 };
 
 LocalSendUIController.prototype.renderReceivedFiles = function () {
@@ -1248,15 +1288,25 @@ LocalSendUIController.prototype.renderTrustedDevices = function () {
 LocalSendUIController.prototype.renderAbout = function () {
     var ui = this.ui;
     var protoVer = (this.state && this.state.protocolVersion) || '2.2';
-    ui.text('ABT_HDR', 'MGU LocalSend');
-    ui.text('ABT_VERSION', 'App Version: ' + this.appVersion);
-    ui.text('ABT_PROTOCOL', 'LocalSend Protocol: v' + protoVer);
-    ui.text('ABT_NOTICE', 'Unofficial open-source LocalSend client for BMW iDrive. Not affiliated with or endorsed by LocalSend.');
-    ui.text('ABT_CREDITS_HDR', 'Open-Source Credits');
-    ui.text('ABT_CRED_LOCALGO', 'localgo (bethropolis/localgo) - MIT License. LocalSend protocol, discovery, and transfer library.');
-    ui.text('ABT_CRED_KIT', 'idrive7-apps kit (cauliflowermossgrape/idrive7-apps) - MIT License. BMW iDrive 7 app runtime and tools.');
-    ui.text('ABT_CRED_PROTO', 'LocalSend Protocol Specification (localsend/protocol) - Apache-2.0 License.');
-    ui.text('ABT_REPO', 'Source: github.com/chyiz/mgu-localsend (GPL-3.0)');
+    var lines = [
+        'MGU LocalSend - Version ' + this.appVersion,
+        'LocalSend Protocol: v' + protoVer + ' compatible',
+        '',
+        'Unofficial open-source LocalSend client for BMW iDrive. Not affiliated with or endorsed by LocalSend.',
+        '',
+        'Open-Source Credits:',
+        '- localgo (bethropolis/localgo) - MIT License',
+        '  LocalSend protocol, discovery, and transfer library.',
+        '',
+        '- idrive7-apps kit (cauliflowermossgrape/idrive7-apps) - MIT License',
+        '  BMW iDrive 7 app runtime and build tools.',
+        '',
+        '- LocalSend Protocol Specification (localsend/protocol) - Apache-2.0 License',
+        '',
+        'Source Code:',
+        'github.com/chyiz/mgu-localsend (GPL-3.0)'
+    ];
+    return ui.text('ABT_BODY', lines.join('\n'));
 };
 
 module.exports = {

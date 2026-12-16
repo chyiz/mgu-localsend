@@ -1,10 +1,9 @@
 'use strict';
 /**
  * Generates flat, minimalist 2D icons for MGU LocalSend (zero dependencies, pure Node zlib):
- *   - apps/localsend/icon.png (140x140 app tile icon)
- *   - apps/localsend/resources/tab_receive.png (63x54 BMW toolbar icon)
- *   - apps/localsend/resources/tab_send.png (63x54 BMW toolbar icon)
- *   - apps/localsend/resources/tab_settings.png (63x54 BMW toolbar icon)
+ *   - apps/localsend/icon.png (140x140 transparent canvas with 108x108 curved rounded-square badge)
+ *   - apps/localsend/toolbar_icons/tab_{receive,send,settings}.png (63x54 inactive toolbar icons)
+ *   - apps/localsend/toolbar_icons/tab_{receive,send,settings}_active.png (63x54 pill-highlighted active icons)
  */
 var fs = require('fs');
 var path = require('path');
@@ -50,7 +49,6 @@ function encodePNG(w, h, rgba) {
     ]);
 }
 
-// Signed distance to a line segment from (ax, ay) to (bx, by)
 function distSegment(px, py, ax, ay, bx, by) {
     var vx = bx - ax, vy = by - ay;
     var wx = px - ax, wy = py - ay;
@@ -61,7 +59,16 @@ function distSegment(px, py, ax, ay, bx, by) {
     return Math.sqrt(dx * dx + dy * dy);
 }
 
-// 4x4 supersampled anti-aliased rasterizer
+// Signed distance to a centered rounded rectangle of half-size (hx, hy) and corner radius r
+// (negative inside, positive outside).
+function sdRoundedBox(px, py, hx, hy, r) {
+    var qx = Math.abs(px) - (hx - r);
+    var qy = Math.abs(py) - (hy - r);
+    var ox = Math.max(qx, 0);
+    var oy = Math.max(qy, 0);
+    return Math.sqrt(ox * ox + oy * oy) + Math.min(Math.max(qx, qy), 0) - r;
+}
+
 function renderSupersampled(w, h, sampleFn) {
     var buf = Buffer.alloc(w * h * 4);
     var sub = 4;
@@ -91,41 +98,53 @@ function renderSupersampled(w, h, sampleFn) {
     return encodePNG(w, h, buf);
 }
 
-// 1. Minimalist flat app icon (140x140):
-//    Flat deep slate background + crisp bold flat teal circle framing two clean opposing arrows.
+// 1. Minimalist flat app icon (140x140 transparent canvas, 108x108 curved badge with r=26):
+//    Fits comfortably inside BMW iDrive 7's curved app-selector focus frame.
 function generateAppIcon() {
     var W = 140, H = 140;
-    var bg = [18, 29, 38, 1];
+    var clear = [0, 0, 0, 0];
+    var bg = [18, 30, 40, 1];
+    var border = [42, 74, 88, 1];
     var teal = [45, 212, 191, 1];
     var mint = [204, 251, 241, 1];
 
     return renderSupersampled(W, H, function (x, y) {
         var cx = x - 70;
         var cy = y - 70;
-        var dist = Math.sqrt(cx * cx + cy * cy);
 
-        // Clean flat outer ring (r=49, stroke=6.5)
-        if (Math.abs(dist - 49) <= 3.25) {
+        // 108x108 curved rounded square (half-size 54, radius 26)
+        var boxD = sdRoundedBox(cx, cy, 54, 54, 26);
+        if (boxD > 0) {
+            return clear;
+        }
+        // Subtle 2px outer rim for clean separation on dark BMW backgrounds
+        if (boxD > -2.0) {
+            return border;
+        }
+
+        var dist = Math.sqrt(cx * cx + cy * cy);
+        // Clean flat inner ring (r=36, stroke=5.0)
+        if (Math.abs(dist - 36) <= 2.5) {
             return teal;
         }
 
-        // Top right-pointing bold rounded arrow: shaft (-22, -13) -> (20, -13) + head (9, -24) -> (22, -13) -> (9, -2)
+        // Top right-pointing flat arrow
         var dTop = Math.min(
-            distSegment(cx, cy, -22, -13, 20, -13),
-            distSegment(cx, cy, 9, -24, 21, -13),
-            distSegment(cx, cy, 21, -13, 9, -2)
+            distSegment(cx, cy, -16, -9.5, 14.5, -9.5),
+            distSegment(cx, cy, 6.5, -17.5, 15.5, -9.5),
+            distSegment(cx, cy, 15.5, -9.5, 6.5, -1.5)
         );
-        if (dTop <= 4.3) {
+        if (dTop <= 3.2) {
             return mint;
         }
 
-        // Bottom left-pointing bold rounded arrow: shaft (22, 13) -> (-20, 13) + head (-9, 24) -> (-21, 13) -> (-9, 2)
+        // Bottom left-pointing flat arrow
         var dBot = Math.min(
-            distSegment(cx, cy, 22, 13, -20, 13),
-            distSegment(cx, cy, -9, 24, -21, 13),
-            distSegment(cx, cy, -21, 13, -9, 2)
+            distSegment(cx, cy, 16, 9.5, -14.5, 9.5),
+            distSegment(cx, cy, -6.5, 17.5, -15.5, 9.5),
+            distSegment(cx, cy, -15.5, 9.5, -6.5, 1.5)
         );
-        if (dBot <= 4.3) {
+        if (dBot <= 3.2) {
             return teal;
         }
 
@@ -133,58 +152,62 @@ function generateAppIcon() {
     });
 }
 
-// 2. BMW Toolbar Icon: Receive (63x54, transparent bg, clean white downward arrow into tray)
-function generateToolbarReceive() {
-    var fg = [238, 242, 246, 1];
-    var clear = [0, 0, 0, 0];
-    return renderSupersampled(63, 54, function (x, y) {
-        var d = Math.min(
-            // Downward arrow shaft + chevron
-            distSegment(x, y, 31.5, 11, 31.5, 31),
-            distSegment(x, y, 23, 23, 31.5, 31.5),
-            distSegment(x, y, 40, 23, 31.5, 31.5),
-            // Clean U-shaped receiving tray
-            distSegment(x, y, 17, 33, 17, 41),
-            distSegment(x, y, 17, 41, 46, 41),
-            distSegment(x, y, 46, 41, 46, 33)
-        );
-        return d <= 2.35 ? fg : clear;
-    });
+function receiveGlyphHit(x, y) {
+    var d = Math.min(
+        distSegment(x, y, 31.5, 12, 31.5, 30.5),
+        distSegment(x, y, 23.5, 23, 31.5, 31),
+        distSegment(x, y, 39.5, 23, 31.5, 31),
+        distSegment(x, y, 18, 32.5, 18, 40),
+        distSegment(x, y, 18, 40, 45, 40),
+        distSegment(x, y, 45, 40, 45, 32.5)
+    );
+    return d <= 2.3;
 }
 
-// 3. BMW Toolbar Icon: Send (63x54, transparent bg, clean upward-right transfer arrow + tray)
-function generateToolbarSend() {
-    var fg = [238, 242, 246, 1];
-    var clear = [0, 0, 0, 0];
-    return renderSupersampled(63, 54, function (x, y) {
-        // Minimalist geometric paper-plane outline
-        var d = Math.min(
-            distSegment(x, y, 15, 25, 48, 12),
-            distSegment(x, y, 48, 12, 35, 42),
-            distSegment(x, y, 35, 42, 28, 30),
-            distSegment(x, y, 28, 30, 15, 25),
-            distSegment(x, y, 28, 30, 46, 14)
-        );
-        return d <= 2.2 ? fg : clear;
-    });
+function sendGlyphHit(x, y) {
+    var d = Math.min(
+        distSegment(x, y, 16, 25, 47, 13),
+        distSegment(x, y, 47, 13, 35, 41),
+        distSegment(x, y, 35, 41, 28, 30),
+        distSegment(x, y, 28, 30, 16, 25),
+        distSegment(x, y, 28, 30, 45, 15)
+    );
+    return d <= 2.15;
 }
 
-// 4. BMW Toolbar Icon: Settings (63x54, transparent bg, clean 6-tooth gear)
-function generateToolbarSettings() {
-    var fg = [238, 242, 246, 1];
+function settingsGlyphHit(x, y) {
+    var cx = x - 31.5;
+    var cy = y - 27;
+    var dist = Math.sqrt(cx * cx + cy * cy);
+    if (Math.abs(dist - 8.0) <= 2.35) return true;
+    for (var i = 0; i < 6; i++) {
+        var ang = (i * Math.PI) / 3;
+        var ax = Math.cos(ang) * 10.0, ay = Math.sin(ang) * 10.0;
+        var bx = Math.cos(ang) * 14.5, by = Math.sin(ang) * 14.5;
+        if (distSegment(cx, cy, ax, ay, bx, by) <= 2.8) return true;
+    }
+    return false;
+}
+
+// 2. BMW Toolbar Icons (63x54):
+//    Inactive: crisp muted silver-white glyph on transparent background.
+//    Active:   vibrant LocalSend-teal rounded pill highlight with pure-white glyph inside.
+function generateToolbarIcon(glyphFn, active) {
     var clear = [0, 0, 0, 0];
+    var inactiveFg = [206, 216, 226, 1];
+    var activeFg = [255, 255, 255, 1];
+    var pillBg = [26, 168, 154, 1];
+    var pillRim = [68, 224, 206, 1];
+
     return renderSupersampled(63, 54, function (x, y) {
-        var cx = x - 31.5;
-        var cy = y - 27;
-        var dist = Math.sqrt(cx * cx + cy * cy);
-        // Inner ring
-        if (Math.abs(dist - 8.5) <= 2.4) return fg;
-        // 6 crisp radial teeth
-        for (var i = 0; i < 6; i++) {
-            var ang = (i * Math.PI) / 3;
-            var ax = Math.cos(ang) * 10.5, ay = Math.sin(ang) * 10.5;
-            var bx = Math.cos(ang) * 15.2, by = Math.sin(ang) * 15.2;
-            if (distSegment(cx, cy, ax, ay, bx, by) <= 2.9) return fg;
+        if (glyphFn(x, y)) {
+            return active ? activeFg : inactiveFg;
+        }
+        if (active) {
+            var d = sdRoundedBox(x - 31.5, y - 27, 29, 23, 11.5);
+            if (d <= 0) {
+                return d > -1.5 ? pillRim : pillBg;
+            }
         }
         return clear;
     });
@@ -196,9 +219,12 @@ fs.mkdirSync(resDir, { recursive: true });
 
 var outputs = [
     [path.join(appDir, 'icon.png'), generateAppIcon()],
-    [path.join(resDir, 'tab_receive.png'), generateToolbarReceive()],
-    [path.join(resDir, 'tab_send.png'), generateToolbarSend()],
-    [path.join(resDir, 'tab_settings.png'), generateToolbarSettings()]
+    [path.join(resDir, 'tab_receive.png'), generateToolbarIcon(receiveGlyphHit, false)],
+    [path.join(resDir, 'tab_receive_active.png'), generateToolbarIcon(receiveGlyphHit, true)],
+    [path.join(resDir, 'tab_send.png'), generateToolbarIcon(sendGlyphHit, false)],
+    [path.join(resDir, 'tab_send_active.png'), generateToolbarIcon(sendGlyphHit, true)],
+    [path.join(resDir, 'tab_settings.png'), generateToolbarIcon(settingsGlyphHit, false)],
+    [path.join(resDir, 'tab_settings_active.png'), generateToolbarIcon(settingsGlyphHit, true)]
 ];
 
 outputs.forEach(function (pair) {

@@ -135,18 +135,19 @@ def build_ui_extended(spec, language='en', hmi='ID7'):
             ]
             tb_items = []
             for btn in scr.get('toolbarItems', []):
-                btype = btn.get('type', 'toolBarCheckBox')
+                btype = btn.get('type', 'toolBarButton')
                 bwidget = btn.get('widget')
                 bname = btn['name']
                 blabel = btn.get('label', '')
                 bicon = btn['icon']
+                bvis = 0 if btn.get('visible') in (0, False) else 1
                 bid = nid()
                 sid_key = kit_build.sid(app, bname)
                 strings[sid_key] = blabel
                 bx = [
                     f'            <component id="{bid}" type="{btype}"'
                     + (f' widget="{bwidget}">' if bwidget else '>'),
-                    '                <property id="2" value="1"/>',
+                    f'                <property id="2" value="{bvis}"/>',
                     '                <property id="3" value="1"/>',
                     '                <property id="1" value="1"/>',
                     '            </component>',
@@ -155,7 +156,7 @@ def build_ui_extended(spec, language='en', hmi='ID7'):
                     'type': btype,
                     'name': bname,
                     'properties': {
-                        'Visible': {'value': 1, 'type': 'UInt'},
+                        'Visible': {'value': bvis, 'type': 'UInt'},
                         'Focusable': {'value': 1, 'type': 'UInt'},
                         'Enabled': {'value': 1, 'type': 'UInt'},
                     },
@@ -180,7 +181,8 @@ def build_ui_extended(spec, language='en', hmi='ID7'):
         if kind == 'popUp':
             widget = scr.get('widget', 'LT_State_PopupSmall')
             cont = {'type': 'popUp', 'name': scr['name'], 'components': {}}
-            x = [f'    <container id="{cid}" type="popUp" widget="{widget}" stackConsumer="false">']
+            touch_attr = ' touchClosable="true"' if scr.get('touchClosable') else ''
+            x = [f'    <container id="{cid}" type="popUp" widget="{widget}" stackConsumer="false"{touch_attr}>']
             items = build_list_items(scr.get('items', []))
             gid = nid()
             x.append(f'        <layoutGroup id="{gid}" name="List">')

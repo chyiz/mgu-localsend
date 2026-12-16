@@ -76,9 +76,12 @@
       "kind": "toolBar",
       "parentState": "MAIN",
       "toolbarItems": [
-        { "name": "TB_RECEIVE", "type": "toolBarCheckBox", "label": "Receive", "icon": "tab_receive.png" },
-        { "name": "TB_SEND", "type": "toolBarCheckBox", "label": "Send", "icon": "tab_send.png" },
-        { "name": "TB_SETTINGS", "type": "toolBarCheckBox", "label": "Settings", "icon": "tab_settings.png" }
+        { "name": "TB_RECEIVE_ON", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Receive", "icon": "tab_receive_active.png", "visible": 1 },
+        { "name": "TB_RECEIVE_OFF", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Receive", "icon": "tab_receive.png", "visible": 0 },
+        { "name": "TB_SEND_ON", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Send", "icon": "tab_send_active.png", "visible": 0 },
+        { "name": "TB_SEND_OFF", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Send", "icon": "tab_send.png", "visible": 1 },
+        { "name": "TB_SETTINGS_ON", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Settings", "icon": "tab_settings_active.png", "visible": 0 },
+        { "name": "TB_SETTINGS_OFF", "type": "toolBarButton", "widget": "LT_Button_Controlbar", "label": "Settings", "icon": "tab_settings.png", "visible": 1 }
       ]
     },
     {
@@ -93,12 +96,14 @@
       ]
     },
     {
-      "name": "TOAST_OVERLAY",
-      "kind": "overlay",
-      "widget": "LT_State_Overlay",
-      "timeout": 3500,
+      "name": "STATUS_POPUP",
+      "kind": "popUp",
+      "widget": "LT_State_PopupSmall",
+      "touchClosable": true,
       "items": [
-        ["overlaytext", "TOAST_TEXT", ""]
+        ["text", "ST_POP_TITLE", "Transfer Complete"],
+        ["text3", "ST_POP_BODY", ""],
+        ["popupbutton", "BTN_ST_POP_OK", "OK"]
       ]
     },
     {
@@ -195,15 +200,7 @@
       "title": "About",
       "parentState": "MAIN",
       "items": [
-        ["header", "ABT_HDR", "MGU LocalSend"],
-        ["text", "ABT_VERSION", "App Version: 0.2.0"],
-        ["text", "ABT_PROTOCOL", "LocalSend Protocol: v2.2"],
-        ["text3", "ABT_NOTICE", "Unofficial open-source LocalSend client for BMW iDrive. Not affiliated with or endorsed by LocalSend."],
-        ["header", "ABT_CREDITS_HDR", "Open-Source Credits"],
-        ["text3", "ABT_CRED_LOCALGO", "localgo (bethropolis/localgo) - MIT License. LocalSend protocol, discovery, and transfer library."],
-        ["text3", "ABT_CRED_KIT", "idrive7-apps kit (cauliflowermossgrape/idrive7-apps) - MIT License. BMW iDrive 7 app runtime and tools."],
-        ["text3", "ABT_CRED_PROTO", "LocalSend Protocol Specification (localsend/protocol) - Apache-2.0 License."],
-        ["text", "ABT_REPO", "Source: github.com/chyiz/mgu-localsend (GPL-3.0)"]
+        ["scroll", "ABT_BODY", "MGU LocalSend"]
       ]
     }
   ],
