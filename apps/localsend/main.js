@@ -48,7 +48,7 @@ mgu.run({
             ui: ui,
             client: client,
             log: log,
-            version: (ctx.spec && ctx.spec.version) || '0.2.1',
+            version: (ctx.spec && ctx.spec.version) || '0.2.2',
             setToolbarIcon: tbIcons.setIcon
         });
 
