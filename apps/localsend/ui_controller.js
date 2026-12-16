@@ -66,7 +66,7 @@ function LocalSendUIController(opts) {
     this.ui = opts.ui;
     this.client = opts.client;
     this.log = opts.log || { info: function () {}, warn: function () {}, error: function () {} };
-    this.appVersion = (opts && opts.version) || '0.2.0';
+    this.appVersion = (opts && opts.version) || '0.2.1';
 
     this.connected = false;
     this.state = null;

@@ -41,7 +41,7 @@ mgu.run({
             ui: ui,
             client: client,
             log: log,
-            version: (ctx.spec && ctx.spec.version) || '0.2.0'
+            version: (ctx.spec && ctx.spec.version) || '0.2.1'
         });
 
         ctrl.init();
