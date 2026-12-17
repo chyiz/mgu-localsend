@@ -48,17 +48,18 @@ type PendingIncoming struct {
 
 // ActiveTransfer tracks live byte progress for either an incoming or outgoing transfer.
 type ActiveTransfer struct {
-	TransferID  string `json:"transferId"`
-	Direction   string `json:"direction"` // "in" or "out"
-	PeerAlias   string `json:"peerAlias"`
-	CurrentFile string `json:"currentFile"`
-	FilesDone   int    `json:"filesDone"`
-	FilesTotal  int    `json:"filesTotal"`
-	BytesDone   int64  `json:"bytesDone"`
-	BytesTotal  int64  `json:"bytesTotal"`
-	Percent     int    `json:"percent"`
-	State       string `json:"state"` // "waiting", "transferring", "done", "cancelled", "error"
-	Error       string `json:"error,omitempty"`
+	TransferID    string `json:"transferId"`
+	Direction     string `json:"direction"` // "in" or "out"
+	PeerAlias     string `json:"peerAlias"`
+	CurrentFile   string `json:"currentFile"`
+	FilesDone     int    `json:"filesDone"`
+	FilesTotal    int    `json:"filesTotal"`
+	BytesDone     int64  `json:"bytesDone"`
+	BytesTotal    int64  `json:"bytesTotal"`
+	Percent       int    `json:"percent"`
+	State         string `json:"state"` // "waiting", "transferring", "done", "cancelled", "error"
+	Error         string `json:"error,omitempty"`
+	ownerClientID string // internal IPC client routing for outbound completion events
 }
 
 // SendSpec identifies one local file to upload to a peer.
@@ -652,9 +653,27 @@ func (p *ProtocolEngine) clearInboundIfMatching(id string) {
 
 // SendFiles sends one or more local files to a discovered peer using localgo's SendToDevice
 // (full LocalSend v2.2 mTLS client cert, fingerprint pinning, SHA-256 verification, retries, and /cancel).
-func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []SendSpec) (ActiveTransfer, error) {
+// Optional ownerClientID scopes outbound transfer_done events to the initiating IPC client.
+func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []SendSpec, ownerClientID ...string) (ActiveTransfer, error) {
+	ownerID := ""
+	if len(ownerClientID) > 0 {
+		ownerID = ownerClientID[0]
+	}
+	return p.sendFilesInternal(ctx, peer, specs, ownerID, nil)
+}
+
+func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, specs []SendSpec, ownerID string, onArmed chan<- error) (ActiveTransfer, error) {
+	signalArmed := func(err error) {
+		if onArmed != nil {
+			onArmed <- err
+			onArmed = nil
+		}
+	}
+
 	if len(specs) == 0 {
-		return ActiveTransfer{}, fmt.Errorf("no files selected")
+		err := fmt.Errorf("no files selected")
+		signalArmed(err)
+		return ActiveTransfer{}, err
 	}
 
 	var totalBytes int64
@@ -666,7 +685,9 @@ func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []S
 	for _, sp := range specs {
 		info, err := os.Stat(sp.Path)
 		if err != nil {
-			return ActiveTransfer{}, fmt.Errorf("cannot read %s: %w", sp.FileName, err)
+			wrapped := fmt.Errorf("cannot read %s: %w", sp.FileName, err)
+			signalArmed(wrapped)
+			return ActiveTransfer{}, wrapped
 		}
 		totalBytes += info.Size()
 		paths = append(paths, sp.Path)
@@ -682,17 +703,20 @@ func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []S
 	if p.activeTr != nil {
 		p.mu.Unlock()
 		cancel()
-		return ActiveTransfer{}, fmt.Errorf("another transfer is already in progress")
+		err := fmt.Errorf("another transfer is already in progress")
+		signalArmed(err)
+		return ActiveTransfer{}, err
 	}
 	dialFn := p.dialContext
 	tr := &ActiveTransfer{
-		TransferID:  trID,
-		Direction:   "out",
-		PeerAlias:   peer.Alias,
-		CurrentFile: specs[0].FileName,
-		FilesTotal:  len(specs),
-		BytesTotal:  totalBytes,
-		State:       "waiting",
+		TransferID:    trID,
+		Direction:     "out",
+		PeerAlias:     peer.Alias,
+		CurrentFile:   specs[0].FileName,
+		FilesTotal:    len(specs),
+		BytesTotal:    totalBytes,
+		State:         "waiting",
+		ownerClientID: ownerID,
 	}
 	p.activeTr = tr
 	p.outCancel = cancel
@@ -700,15 +724,20 @@ func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []S
 
 	p.notifyTransferActive(true)
 	p.notifyState()
+	signalArmed(nil)
 
-	defer func() {
-		cancel()
-		p.mu.Lock()
-		p.outCancel = nil
-		p.activeTr = nil
-		p.mu.Unlock()
-		p.notifyTransferActive(false)
-	}()
+	var cleanupOnce sync.Once
+	clearActive := func() {
+		cleanupOnce.Do(func() {
+			cancel()
+			p.mu.Lock()
+			p.outCancel = nil
+			p.activeTr = nil
+			p.mu.Unlock()
+			p.notifyTransferActive(false)
+		})
+	}
+	defer clearActive()
 
 	if dialFn != nil {
 		opts = append(opts, lgsend.WithDialContext(dialFn))
@@ -771,12 +800,13 @@ func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []S
 	err := lgsend.SendToDevice(sendCtx, lcfg, device, paths, lglogging.NewQuiet(), opts...)
 
 	finalTr := ActiveTransfer{
-		TransferID:  trID,
-		Direction:   "out",
-		PeerAlias:   peer.Alias,
-		CurrentFile: specs[len(specs)-1].FileName,
-		FilesTotal:  len(specs),
-		BytesTotal:  totalBytes,
+		TransferID:    trID,
+		Direction:     "out",
+		PeerAlias:     peer.Alias,
+		CurrentFile:   specs[len(specs)-1].FileName,
+		FilesTotal:    len(specs),
+		BytesTotal:    totalBytes,
+		ownerClientID: ownerID,
 	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || sendCtx.Err() != nil {
@@ -786,6 +816,9 @@ func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []S
 			finalTr.State = "error"
 			finalTr.Error = friendlySendError(err)
 		}
+		// Clear activeTr BEFORE invoking OnTransferDone so no stale "waiting"/"transferring"
+		// state snapshot can ever be broadcast after transfer_done!
+		clearActive()
 		if p.hooks.OnTransferDone != nil {
 			p.hooks.OnTransferDone(finalTr, nil)
 		}
@@ -796,6 +829,7 @@ func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []S
 	finalTr.BytesDone = totalBytes
 	finalTr.Percent = 100
 	finalTr.State = "done"
+	clearActive()
 	if p.hooks.OnTransferDone != nil {
 		p.hooks.OnTransferDone(finalTr, nil)
 	}

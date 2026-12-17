@@ -52,6 +52,7 @@ type Daemon struct {
 }
 
 type ipcClient struct {
+	id        string
 	conn      net.Conn
 	peer      PeerIdentity
 	sendCh    chan []byte
@@ -161,13 +162,20 @@ func NewDaemon(iface string, port int, idleExitDur time.Duration, identity *Iden
 			d.BroadcastState()
 		},
 		OnTransferDone: func(tr ActiveTransfer, saved []SpoolItem) {
-			d.broadcastEvent(IPCResponse{
+			ev := IPCResponse{
 				Type:     "transfer_done",
 				OK:       tr.State == "done",
 				Error:    tr.Error,
 				Transfer: &tr,
 				Items:    saved,
-			})
+			}
+			// Scope outbound transfer_done strictly to the initiating IPC client so other
+			// background OAP apps (e.g. standalone LocalSend) do not pop duplicate modals.
+			if tr.Direction == "out" && tr.ownerClientID != "" {
+				d.sendEventToClient(tr.ownerClientID, ev)
+			} else {
+				d.broadcastEvent(ev)
+			}
 			d.BroadcastState()
 		},
 	})
@@ -278,6 +286,28 @@ func (d *Daemon) BroadcastState() {
 	d.broadcastEvent(IPCResponse{Type: "state", OK: true, State: &st})
 }
 
+func (d *Daemon) sendEventToClient(clientID string, ev IPCResponse) {
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	raw = append(raw, '\n')
+
+	d.mu.Lock()
+	var target *ipcClient
+	for c := range d.clients {
+		if c.id == clientID && c.subscribe {
+			target = c
+			break
+		}
+	}
+	d.mu.Unlock()
+
+	if target != nil {
+		target.enqueueRaw(raw, ev.Type == "state")
+	}
+}
+
 func (d *Daemon) broadcastEvent(ev IPCResponse) {
 	raw, err := json.Marshal(ev)
 	if err != nil {
@@ -352,6 +382,7 @@ func (d *Daemon) handleClient(conn *net.UnixConn) {
 // ServeConn handles one NDJSON IPC stream (used by both Unix sockets and in-memory tests).
 func (d *Daemon) ServeConn(conn net.Conn, peer PeerIdentity) {
 	client := &ipcClient{
+		id:        "cli_" + randomID(6),
 		conn:      conn,
 		peer:      peer,
 		sendCh:    make(chan []byte, 32),
@@ -685,15 +716,26 @@ func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCRe
 		return IPCResponse{OK: false, Error: "Device is no longer available"}
 	}
 
-	// Run transfer asynchronously so IPC stays responsive (progress & cancel work live).
+	// Run transfer asynchronously so IPC stays responsive (progress & cancel work live),
+	// but wait until activeTr/outCancel are armed so immediate cancel_transfer works cleanly
+	// and concurrent-transfer / file-stat errors fail synchronously.
+	armedCh := make(chan error, 1)
+	ownerID := ""
+	if c != nil {
+		ownerID = c.id
+	}
 	go func() {
 		defer func() {
 			if oneshotLeaseID != "" {
 				d.releaseOneshotLease(c, oneshotLeaseID)
 			}
 		}()
-		_, _ = d.proto.SendFiles(context.Background(), peer, specs)
+		_, _ = d.proto.sendFilesInternal(context.Background(), peer, specs, ownerID, armedCh)
 	}()
+
+	if armErr := <-armedCh; armErr != nil {
+		return IPCResponse{OK: false, Error: armErr.Error()}
+	}
 
 	st := d.Snapshot()
 	return IPCResponse{OK: true, State: &st}

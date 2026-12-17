@@ -715,6 +715,160 @@ func TestSendMultipleFilesIPCAndSandboxValidation(t *testing.T) {
 	connB.call(t, IPCRequest{Op: "stop_sharing"})
 }
 
+func TestOutboundEventRoutingDeclineStateOrderAndCancel(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	fwA := &spyFirewall{}
+	fwB := &spyFirewall{}
+	mn := newMemNet()
+
+	daemonA, cleanupA := startTestDaemon(t, dirA, fwA, mn, 54021, 5*time.Second, nil)
+	defer cleanupA()
+	daemonB, cleanupB := startTestDaemon(t, dirB, fwB, mn, 54022, 5*time.Second, nil)
+	defer cleanupB()
+
+	// Connect TWO clients to daemonA: a foreground sender (dashcam_sender) and a background app (localsend).
+	senderEvs := make(chan IPCResponse, 64)
+	bgEvs := make(chan IPCResponse, 64)
+	connSender := newTestRPCClientWithEvents(t, daemonA, PeerIdentity{UID: 12302, GID: 12302, PID: os.Getpid(), AppID: "oap_12302"}, senderEvs)
+	defer connSender.Close()
+	connBg := newTestRPCClientWithEvents(t, daemonA, PeerIdentity{UID: 12201, GID: 12201, PID: os.Getpid(), AppID: "localsend"}, bgEvs)
+	defer connBg.Close()
+	connB := newTestRPCClient(t, daemonB)
+	defer connB.Close()
+
+	stA := connSender.call(t, IPCRequest{Op: "start_sharing", DurationSec: 180})
+	stB := connB.call(t, IPCRequest{Op: "start_sharing", DurationSec: 180})
+	if !stA.OK || !stB.OK {
+		t.Fatalf("start_sharing failed: A=%+v B=%+v", stA, stB)
+	}
+	if err := daemonA.discovery.ProbePeer("https", "127.0.0.1", stB.State.Port); err != nil {
+		t.Fatalf("ProbePeer A->B failed: %v", err)
+	}
+	peersA := daemonA.discovery.Peers()
+	if len(peersA) != 1 {
+		t.Fatalf("expected 1 peer on A, got %+v", peersA)
+	}
+
+	appData := filepath.Join(dirA, "oap", "oap_12302", "data")
+	_ = os.MkdirAll(appData, 0o755)
+	clipPath := filepath.Join(appData, "clip.mp4")
+	_ = os.WriteFile(clipPath, []byte("sample-clip-payload"), 0o644)
+
+	drain := func(ch chan IPCResponse) {
+		for {
+			select {
+			case <-ch:
+			default:
+				return
+			}
+		}
+	}
+	waitPendingOnB := func() string {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			sb := connB.call(t, IPCRequest{Op: "state"})
+			if sb.State != nil && sb.State.PendingIncoming != nil {
+				return sb.State.PendingIncoming.TransferID
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for pending incoming prompt on B")
+		return ""
+	}
+	waitTransferDoneAndCheckNoStaleState := func(wantState string) IPCResponse {
+		var doneEv IPCResponse
+		found := false
+		deadline := time.After(4 * time.Second)
+		for !found {
+			select {
+			case ev := <-senderEvs:
+				if ev.Type == "transfer_done" {
+					doneEv = ev
+					found = true
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for sender transfer_done (wantState=%s)", wantState)
+			}
+		}
+		if doneEv.Transfer == nil || doneEv.Transfer.State != wantState {
+			t.Fatalf("unexpected transfer_done: %+v (wantState=%s)", doneEv.Transfer, wantState)
+		}
+		// Inspect all subsequent state events for 150ms: NONE may have a stale non-nil ActiveTransfer!
+		quiet := time.After(150 * time.Millisecond)
+		for {
+			select {
+			case ev := <-senderEvs:
+				if ev.Type == "state" && ev.State != nil && ev.State.ActiveTransfer != nil {
+					t.Fatalf("stale ActiveTransfer broadcast AFTER transfer_done (%s): %+v", wantState, ev.State.ActiveTransfer)
+				}
+			case <-quiet:
+				return doneEv
+			}
+		}
+	}
+	assertNoBgTransferDone := func(phase string) {
+		for {
+			select {
+			case ev := <-bgEvs:
+				if ev.Type == "transfer_done" {
+					t.Fatalf("background client unexpectedly received outbound transfer_done during %s: %+v", phase, ev.Transfer)
+				}
+			default:
+				return
+			}
+		}
+	}
+
+	// Part A: Receiver declines -> sender gets transfer_done(error: Declined...) with NO stale activeTransfer afterward,
+	// and background client gets ZERO transfer_done events.
+	drain(senderEvs)
+	drain(bgEvs)
+	if r := connSender.call(t, IPCRequest{Op: "send_file", PeerID: peersA[0].ID, Path: clipPath, Title: "clip.mp4"}); !r.OK {
+		t.Fatalf("send_file failed: %+v", r)
+	}
+	pendID := waitPendingOnB()
+	if r := connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendID, Accept: false}); !r.OK {
+		t.Fatalf("decline failed: %+v", r)
+	}
+	declEv := waitTransferDoneAndCheckNoStaleState("error")
+	if !strings.Contains(declEv.Transfer.Error, "Declined") {
+		t.Fatalf("expected Declined error, got %q", declEv.Transfer.Error)
+	}
+	assertNoBgTransferDone("decline")
+
+	// Part B: Sender cancels while waiting for receiver -> sender gets transfer_done(cancelled) and NO stale state.
+	drain(senderEvs)
+	drain(bgEvs)
+	if r := connSender.call(t, IPCRequest{Op: "send_file", PeerID: peersA[0].ID, Path: clipPath, Title: "clip.mp4"}); !r.OK {
+		t.Fatalf("send_file (cancel test) failed: %+v", r)
+	}
+	pendB := waitPendingOnB()
+	if r := connSender.call(t, IPCRequest{Op: "cancel_transfer"}); !r.OK {
+		t.Fatalf("cancel_transfer failed: %+v", r)
+	}
+	waitTransferDoneAndCheckNoStaleState("cancelled")
+	assertNoBgTransferDone("cancel")
+	// Clear B's pending prompt from the aborted Part B attempt before Part C.
+	_ = connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendB, Accept: false})
+
+	// Part C: Receiver accepts -> ONLY sender gets transfer_done(done); background client gets ZERO transfer_done.
+	drain(senderEvs)
+	drain(bgEvs)
+	if r := connSender.call(t, IPCRequest{Op: "send_file", PeerID: peersA[0].ID, Path: clipPath, Title: "clip.mp4"}); !r.OK {
+		t.Fatalf("send_file (accept test) failed: %+v", r)
+	}
+	pendID = waitPendingOnB()
+	if r := connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendID, Accept: true}); !r.OK {
+		t.Fatalf("accept failed: %+v", r)
+	}
+	waitTransferDoneAndCheckNoStaleState("done")
+	assertNoBgTransferDone("accept")
+
+	connSender.call(t, IPCRequest{Op: "stop_sharing"})
+	connB.call(t, IPCRequest{Op: "stop_sharing"})
+}
+
 type memListener struct {
 	addr   net.Addr
 	ch     chan net.Conn
@@ -816,8 +970,12 @@ func startTestDaemon(t *testing.T, dataDir string, fw Firewall, mn *memNet, port
 }
 
 type testRPCClient struct {
-	conn net.Conn
-	rd   *bufio.Reader
+	conn    net.Conn
+	rd      *bufio.Reader
+	mu      sync.Mutex
+	replies map[string]chan IPCResponse
+	events  chan IPCResponse
+	async   bool
 }
 
 func newTestRPCClient(t *testing.T, d *Daemon) *testRPCClient {
@@ -832,6 +990,48 @@ func newTestRPCClientAs(t *testing.T, d *Daemon, peer PeerIdentity) *testRPCClie
 	return &testRPCClient{conn: clientEnd, rd: bufio.NewReaderSize(clientEnd, 64*1024)}
 }
 
+func newTestRPCClientWithEvents(t *testing.T, d *Daemon, peer PeerIdentity, events chan IPCResponse) *testRPCClient {
+	t.Helper()
+	clientEnd, serverEnd := net.Pipe()
+	go d.ServeConn(serverEnd, peer)
+	c := &testRPCClient{
+		conn:    clientEnd,
+		rd:      bufio.NewReaderSize(clientEnd, 64*1024),
+		replies: map[string]chan IPCResponse{},
+		events:  events,
+		async:   true,
+	}
+	go func() {
+		for {
+			line, err := c.rd.ReadString('\n')
+			if err != nil {
+				return
+			}
+			var resp IPCResponse
+			if err := json.Unmarshal([]byte(line), &resp); err != nil {
+				continue
+			}
+			if resp.Type == "reply" && resp.RID != "" {
+				c.mu.Lock()
+				ch := c.replies[resp.RID]
+				delete(c.replies, resp.RID)
+				c.mu.Unlock()
+				if ch != nil {
+					ch <- resp
+				}
+				continue
+			}
+			if c.events != nil {
+				select {
+				case c.events <- resp:
+				default:
+				}
+			}
+		}
+	}()
+	return c
+}
+
 func (c *testRPCClient) Close() { _ = c.conn.Close() }
 
 func (c *testRPCClient) call(t *testing.T, req IPCRequest) IPCResponse {
@@ -839,6 +1039,22 @@ func (c *testRPCClient) call(t *testing.T, req IPCRequest) IPCResponse {
 	req.RID = randomID(4)
 	raw, _ := json.Marshal(req)
 	raw = append(raw, '\n')
+	if c.async {
+		ch := make(chan IPCResponse, 1)
+		c.mu.Lock()
+		c.replies[req.RID] = ch
+		c.mu.Unlock()
+		if _, err := c.conn.Write(raw); err != nil {
+			t.Fatalf("rpc write: %v", err)
+		}
+		select {
+		case resp := <-ch:
+			return resp
+		case <-time.After(5 * time.Second):
+			t.Fatalf("rpc read timeout (%s)", req.Op)
+			return IPCResponse{}
+		}
+	}
 	if _, err := c.conn.Write(raw); err != nil {
 		t.Fatalf("rpc write: %v", err)
 	}
