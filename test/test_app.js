@@ -301,9 +301,26 @@ async function run() {
     assert.strictEqual(ui.closed[ui.closed.length - 1], 'PICK_APP_FILES');
     assert.ok(/drive_log_2026\.jsonl/.test(ui.texts.SND_SELECTED));
 
-    // Send selected App File to Clean Lemon
+    // Send selected App File to Clean Lemon -> own outbound transfer_done opens STATUS_POPUP
+    var opensBeforeOwn = ui.opened.length;
     await ui.click('SND_PEER_0');
     assert.deepStrictEqual(client.calls[client.calls.length - 1], ['sendOutbox', 'PEER1', 'out1']);
+    client.emit('transfer_done', {
+        transfer: { direction: 'out', state: 'done', currentFile: 'drive_log_2026.jsonl', peerAlias: 'Clean Lemon', filesDone: 1, filesTotal: 1 }
+    });
+    await flushMicrotasks();
+    assert.strictEqual(ui.opened[ui.opened.length - 1], 'STATUS_POPUP');
+    assert.strictEqual(ui.texts.ST_POP_TITLE, 'File Sent');
+    assert.ok(ui.opened.length > opensBeforeOwn);
+    await ui.click('BTN_ST_POP_OK');
+
+    // Foreign outbound transfer_done (from another app like Dashcam Sender) must NOT open STATUS_POPUP!
+    var opensBeforeForeign = ui.opened.length;
+    client.emit('transfer_done', {
+        transfer: { direction: 'out', state: 'done', currentFile: 'DriveRecorder_clip.mp4', peerAlias: 'Clean Lemon', filesDone: 1, filesTotal: 1 }
+    });
+    await flushMicrotasks();
+    assert.strictEqual(ui.opened.length, opensBeforeForeign, 'foreign outbound transfer_done must not open STATUS_POPUP');
 
     // Browse USB Drive -> enter Routes folder -> pick alps.gpx -> send
     await ui.click('BTN_PICK_USB');

@@ -80,6 +80,7 @@ function LocalSendUIController(opts) {
     this.activeTab = 'receive'; // 'receive' | 'send' | 'settings'
     this.receiveExplicitActive = false;
     this.sendDiscoveryLease = false;
+    this.ownOutboundSend = false;
 
     // Temporary inline notices
     this.receiveNotice = '';
@@ -228,6 +229,7 @@ LocalSendUIController.prototype.init = function () {
         self.connected = false;
         self.receiveExplicitActive = false;
         self.sendDiscoveryLease = false;
+        self.ownOutboundSend = false;
         self.render();
     });
     this.client.on('state', function (st) {
@@ -422,10 +424,15 @@ LocalSendUIController.prototype.handleTransferDone = function (ev) {
             this.setReceiveNotice(friendlyError(tr.error));
         }
     } else if (tr.direction === 'out') {
+        if (!this.ownOutboundSend) return;
+        this.ownOutboundSend = false;
         if (tr.state === 'done') {
-            var okMsg = 'Sent ' + (tr.currentFile || 'file') + ' to ' + (tr.peerAlias || 'device');
+            var outCount = Number(tr.filesDone) || Number(tr.filesTotal) || 1;
+            var okMsg = outCount > 1
+                ? 'Sent ' + outCount + ' files to ' + (tr.peerAlias || 'device')
+                : 'Sent ' + (tr.currentFile || 'file') + ' to ' + (tr.peerAlias || 'device');
             this.setSendNotice(okMsg);
-            this.showStatusPopup('File Sent', okMsg);
+            this.showStatusPopup(outCount > 1 ? 'Files Sent' : 'File Sent', okMsg);
         } else if (tr.state === 'cancelled') {
             this.setSendNotice('Transfer cancelled');
         } else if (tr.error) {
@@ -532,6 +539,7 @@ LocalSendUIController.prototype.onPeerClick = function (idx) {
         return Promise.resolve();
     }
     var sel = this.sendSelection;
+    this.ownOutboundSend = true;
     this.setSendNotice('Sending ' + sel.name + ' to ' + peer.alias + '...');
     this.renderMain();
 
@@ -543,12 +551,14 @@ LocalSendUIController.prototype.onPeerClick = function (idx) {
     } else if (sel.source === 'usb') {
         p = this.client.sendUSB(peer.id, sel.drive, sel.relPath);
     } else {
+        this.ownOutboundSend = false;
         return Promise.resolve();
     }
     return p.then(function (r) {
         if (r && r.state) self.state = r.state;
         self.renderMain();
     }).catch(function (err) {
+        self.ownOutboundSend = false;
         self.setSendNotice(friendlyError(err));
         self.renderMain();
     });
@@ -1035,7 +1045,9 @@ LocalSendUIController.prototype.renderMain = function () {
 
         var statusLine = '';
         if (outgoingTr) {
-            if (outgoingTr.state === 'waiting') {
+            if (outgoingTr.state === 'cancelled') {
+                statusLine = 'Cancelling transfer...';
+            } else if (outgoingTr.state === 'waiting') {
                 statusLine = 'Waiting for ' + (outgoingTr.peerAlias || 'device') + ' to accept...';
             } else {
                 statusLine = 'Sending ' + (outgoingTr.currentFile || 'file') + ' to ' +
