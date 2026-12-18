@@ -1,7 +1,7 @@
 {
   "id": "mgu-localsend",
   "kind": "tool",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "license": "MIT",
   "title": "MGU LocalSend Service",
   "description": "Unofficial on-demand LocalSend v2.2 Wi-Fi file sharing service for BMW iDrive (zero standby battery drain)",
