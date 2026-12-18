@@ -22,7 +22,7 @@
   "mguHmi": ["ID7"],
   "kitModules": ["toolbar_icon"],
   "requires": {
-    "mgu-localsend": "0.2.0"
+    "mgu-localsend": "0.2.3"
   },
   "signals": {
     "de.bmw.infrastructure.VehicleCondition": {
@@ -48,7 +48,6 @@
 
         ["header", "SND_SEL_HDR", "Selection", {"2": 0}],
         ["text", "SND_SELECTED", "", {"2": 0}],
-        ["tworow", "BTN_PICK_APP", "Select from App Files", {"2": 0}],
         ["tworow", "BTN_PICK_USB", "Select from USB Drive", {"2": 0}],
         ["tworow", "BTN_PICK_RCV", "Select from Received Files", {"2": 0}],
         ["separator", "SND_SEP", "", {"2": 0}],
@@ -68,7 +67,8 @@
         ["tworow", "SET_TIMER", "Auto-Off Timer", {"2": 0}],
         ["tworow", "SET_AUTO_ACCEPT", "Auto-Accept Trusted Devices", {"2": 0}],
         ["tworow", "SET_TRUSTED", "Trusted Devices", {"2": 0}],
-        ["tworow", "SET_STORAGE", "Saved Files Storage", {"2": 0}],
+        ["tworow", "SET_STORAGE", "Received Files Storage", {"2": 0}],
+        ["tworow", "SET_DIAG", "Session Diagnostics", {"2": 0}],
         ["tworow", "SET_ABOUT", "About", {"2": 0}]
       ]
     },
@@ -139,25 +139,6 @@
       ]
     },
     {
-      "name": "PICK_APP_FILES",
-      "kind": "menu",
-      "title": "Select App File",
-      "parentState": "MAIN",
-      "items": [
-        ["text", "PAPP_HDR", "App Files Ready to Send"],
-        ["tworow", "PAPP_SLOT_0", ""],
-        ["tworow", "PAPP_SLOT_1", ""],
-        ["tworow", "PAPP_SLOT_2", ""],
-        ["tworow", "PAPP_SLOT_3", ""],
-        ["tworow", "PAPP_SLOT_4", ""],
-        ["tworow", "PAPP_SLOT_5", ""],
-        ["tworow", "PAPP_SLOT_6", ""],
-        ["tworow", "PAPP_SLOT_7", ""],
-        ["button", "PAPP_PREV", "Previous Page"],
-        ["button", "PAPP_NEXT", "Next Page"]
-      ]
-    },
-    {
       "name": "PICK_USB_FILES",
       "kind": "menu",
       "title": "Select USB File",
@@ -190,6 +171,20 @@
         ["tworow", "TR_SLOT_3", ""],
         ["tworow", "TR_SLOT_4", ""],
         ["tworow", "TR_SLOT_5", ""]
+      ]
+    },
+    {
+      "name": "DIAGNOSTICS",
+      "kind": "menu",
+      "title": "Session Diagnostics",
+      "parentState": "MAIN",
+      "items": [
+        ["header", "DIAG_HDR", "Active Session Status"],
+        ["text3", "DIAG_SUMMARY", "Loading session status..."],
+        ["text3", "DIAG_CLIENTS", ""],
+        ["text", "DIAG_NOTICE", "", {"2": 0}],
+        ["tworow", "BTN_DIAG_REFRESH", "Refresh Status"],
+        ["tworow", "BTN_DIAG_RESET", "Reset Active Session"]
       ]
     },
     {

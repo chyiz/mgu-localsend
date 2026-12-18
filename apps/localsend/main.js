@@ -48,21 +48,23 @@ mgu.run({
         var ctrl = new LocalSendUIController({
             ui: ui,
             client: client,
+            settings: ctx.settings,
+            dataDir: ctx.dataDir,
+            usbRoot: '/media',
             log: log,
-            version: (ctx.spec && ctx.spec.version) || '0.2.2',
+            version: (ctx.spec && ctx.spec.version) || '0.2.3',
             setToolbarIcon: tbIcons.setIcon
         });
 
         ctrl.init();
         client.start();
 
-        // Early-stop trigger when ignition switches off (daemon also cleans up directly on SIGTERM).
         var vcSub = null;
         if (signals && typeof signals.watch === 'function') {
             signals.watch('de.bmw.infrastructure.VehicleCondition', '1', {
                 VehicleCondition: function (v) {
                     if (isPowerOffCondition(v)) {
-                        log.info('VehicleCondition indicates standby/off; stopping active sharing');
+                        log.info('VehicleCondition indicates standby/off; stopping active session');
                         ctrl.onVehicleSleep();
                     }
                 }
@@ -71,7 +73,6 @@ mgu.run({
             }).catch(function () {});
         }
 
-        // Periodic refresh of countdown/confirmation labels while visible.
         var tick = setInterval(function () {
             try { ctrl.render(); } catch (e) { log.error('render tick', e); }
         }, 1000);

@@ -1,21 +1,33 @@
 'use strict';
 /**
- * ui_controller.js - Design 1 native BMW iDrive 7 split-screen controller for MGU LocalSend.
+ * ui_controller.js - Native BMW iDrive 7 split-screen controller for MGU LocalSend.
  *
  * Layout:
  *   - MAIN (LT_State_Wide_Player) + MAIN_TOOLBAR (native vertical control rail: Receive / Send / Settings)
  *   - INCOMING_POPUP (LT_State_PopupSmall) for modal Accept / Decline on incoming transfers
  *   - STATUS_POPUP (LT_State_PopupSmall) for completion feedback with OK button + auto-close
- *   - LT_State_Wide drill-down screens: RECEIVED_FILES, FILE_DETAILS, PICK_APP_FILES,
- *     PICK_USB_FILES, TRUSTED_DEVICES, ABOUT
+ *   - LT_State_Wide drill-down screens: RECEIVED_FILES, FILE_DETAILS, PICK_USB_FILES,
+ *     TRUSTED_DEVICES, DIAGNOSTICS, ABOUT
  *
  * Strict Node 8.16.2 compatibility: no optional chaining, no ??, no object spread.
  */
+var LocalFileStore = require('./local_files').LocalFileStore;
 
 var PAGE_SIZE = 8;
 var PEER_SLOTS = 5;
 var TRUSTED_SLOTS = 6;
 var TIMER_CHOICES = [180, 300, 600]; // 3 min, 5 min, 10 min
+var APP_SCREENS = [
+    'MAIN',
+    'RECEIVED_FILES',
+    'FILE_DETAILS',
+    'PICK_USB_FILES',
+    'TRUSTED_DEVICES',
+    'DIAGNOSTICS',
+    'ABOUT',
+    'INCOMING_POPUP',
+    'STATUS_POPUP'
+];
 
 function formatBytes(n) {
     var num = Number(n) || 0;
@@ -49,26 +61,44 @@ function peerSubtitle(peer) {
 }
 
 function friendlyError(err) {
+    if (err && err.status === 409) {
+        return 'Another transfer is in progress. Wait for it to finish and try again.';
+    }
     var raw = err && err.message ? String(err.message) : String(err || '');
     if (!raw) return 'Something went wrong. Please try again.';
     if (/CarPlay|Wi-Fi|wifi/i.test(raw)) return 'Connect your phone to CarPlay or car Wi-Fi first.';
     if (/Declined/i.test(raw)) return 'Transfer was declined on the receiving device.';
+    if (/currently in progress|another transfer/i.test(raw)) return 'Another transfer is in progress. Wait for it to finish and try again.';
     if (/busy/i.test(raw)) return 'The receiving device is busy with another transfer.';
     if (/PIN/i.test(raw)) return 'The receiving device requires a PIN.';
-    if (/no longer available/i.test(raw)) return 'Device is no longer nearby. Refresh and try again.';
+    if (/verification failed/i.test(raw)) return 'File transfer could not be verified. Please try again.';
+    if (/no longer available/i.test(raw)) return 'Device or file is no longer available. Refresh and try again.';
+    if (/free space on the USB|ENOSPC/i.test(raw)) return 'Not enough free space on the USB drive.';
+    if (/read-only|write-protected|EROFS/i.test(raw)) return 'The USB drive is read-only or write-protected.';
+    if (/Could not copy file to USB/i.test(raw)) return 'Could not copy file to the USB drive.';
     if (/USB drive/i.test(raw)) return 'Insert a USB drive and try again.';
-    if (/storage limit|free space/i.test(raw)) return 'Not enough storage space left. Clear saved files in Settings.';
-    if (/connect|ENOENT|ECONNREFUSED|timeout/i.test(raw)) return 'LocalSend Service is unavailable. Check MGU Store.';
-    return raw;
+    if (/storage limit|free disk space|free space/i.test(raw)) return 'Not enough storage space left on the car. Remove saved files in Settings.';
+    if (/cancelled|canceled/i.test(raw)) return 'Transfer cancelled.';
+    if (/connect|ENOENT|ECONNREFUSED|not running|timed out|timeout|closed/i.test(raw)) return 'LocalSend Service is unavailable. Check MGU Store.';
+    if (/403|permission denied|not owner|cannot cancel|restricted/i.test(raw) || (err && err.status === 403)) {
+        return 'This action is not available right now.';
+    }
+    return 'Something went wrong. Please try again.';
 }
 
 function LocalSendUIController(opts) {
+    opts = opts || {};
     this.ui = opts.ui;
     this.client = opts.client;
+    this.settings = opts.settings || null;
+    this.autoOffSecFallback = 300;
+    this.files = opts.fileStore || new LocalFileStore({
+        dataDir: opts.dataDir,
+        usbRoot: opts.usbRoot || '/media'
+    });
     this.log = opts.log || { info: function () {}, warn: function () {}, error: function () {} };
-    this.appVersion = (opts && opts.version) || '0.2.2';
-    this.setToolbarIcon = (opts && opts.setToolbarIcon) || null;
-    // Matches initial static icons declared in app.json MAIN_TOOLBAR
+    this.appVersion = opts.version || '0.2.3';
+    this.setToolbarIcon = opts.setToolbarIcon || null;
     this.toolbarIcons = {
         TB_RECEIVE: 'tab_receive_active.png',
         TB_SEND: 'tab_send.png',
@@ -81,6 +111,7 @@ function LocalSendUIController(opts) {
     this.receiveExplicitActive = false;
     this.sendDiscoveryLease = false;
     this.ownOutboundSend = false;
+    this._bgTimer = null;
 
     // Temporary inline notices
     this.receiveNotice = '';
@@ -88,23 +119,24 @@ function LocalSendUIController(opts) {
     this.sendNotice = '';
     this.sendNoticeUntil = 0;
     this.detailStatus = '';
+    this.diagNotice = '';
+    this.diagSnapshot = null;
 
     // Pending incoming popup & status popup tracking
     this.lastPromptedTransferId = null;
     this.popupOpen = false;
     this.statusPopupTimer = null;
 
-    // Send selection: { source: 'outbox'|'inbox'|'usb', id?, drive?, relPath?, name, size, sourceLabel }
+    // Send selection: { path, name, size, sourceLabel }
     this.sendSelection = null;
 
-    // Cached lists & pagination
-    this.outboxItems = [];
+    // Local received files & USB browsing state
     this.inboxItems = [];
+    this.inboxTotalBytes = 0;
     this.inboxPage = 0;
     this.inboxPickerMode = false;
     this.selectedInboxItem = null;
 
-    this.appPickPage = 0;
     this.usbDrives = [];
     this.usbDrive = null;
     this.usbRelPath = '';
@@ -116,9 +148,45 @@ function LocalSendUIController(opts) {
     this.confirmUntil = 0;
 }
 
+LocalSendUIController.prototype.getAutoOffSec = function () {
+    var val = this.settings && typeof this.settings.get === 'function'
+        ? Number(this.settings.get('autoOffSec'))
+        : this.autoOffSecFallback;
+    return TIMER_CHOICES.indexOf(val) >= 0 ? val : 300;
+};
+
+LocalSendUIController.prototype.setAutoOffSec = function (sec) {
+    var val = TIMER_CHOICES.indexOf(sec) >= 0 ? sec : 300;
+    this.autoOffSecFallback = val;
+    if (this.settings && typeof this.settings.set === 'function') {
+        this.settings.set('autoOffSec', val);
+    }
+};
+
+LocalSendUIController.prototype.refreshLocalStorage = function () {
+    var snap = this.files.listReceived();
+    this.inboxItems = snap.items;
+    this.inboxTotalBytes = snap.totalBytes;
+};
+
+LocalSendUIController.prototype.refreshUsbDrives = function () {
+    this.usbDrives = this.files.listUsbDrives();
+};
+
+LocalSendUIController.prototype.isAnyScreenVisible = function () {
+    if (!this.ui || typeof this.ui.isVisible !== 'function') return true;
+    for (var i = 0; i < APP_SCREENS.length; i++) {
+        if (this.ui.isVisible(APP_SCREENS[i])) return true;
+    }
+    return false;
+};
+
 LocalSendUIController.prototype.init = function () {
     var self = this;
     var ui = this.ui;
+
+    this.refreshLocalStorage();
+    this.refreshUsbDrives();
 
     // Side BMW toolbar tabs (3 fixed buttons — never hidden/reordered)
     ui.onClick('TB_RECEIVE', function () { return self.switchTab('receive'); });
@@ -144,7 +212,6 @@ LocalSendUIController.prototype.init = function () {
     ui.onClick('BTN_ST_POP_OK', function () { return self.closeStatusPopup(); });
 
     // Send tab actions
-    ui.onClick('BTN_PICK_APP', function () { return self.openAppPicker(); });
     ui.onClick('BTN_PICK_USB', function () { return self.openUsbPicker(); });
     ui.onClick('BTN_PICK_RCV', function () { return self.openReceivedFiles(true); });
     ui.onClick('BTN_SND_CANCEL', function () { return self.onCancelTransfer(); });
@@ -161,6 +228,7 @@ LocalSendUIController.prototype.init = function () {
     ui.onClick('SET_AUTO_ACCEPT', function () { return self.onToggleAutoAccept(); });
     ui.onClick('SET_TRUSTED', function () { return self.openTrustedDevices(); });
     ui.onClick('SET_STORAGE', function () { return self.onClearAllStorage(); });
+    ui.onClick('SET_DIAG', function () { return self.openDiagnostics(); });
     ui.onClick('SET_ABOUT', function () { return self.openAbout(); });
 
     // Received Files sub-screen
@@ -182,20 +250,6 @@ LocalSendUIController.prototype.init = function () {
     ui.onClick('BTN_DET_USB', function () { return self.onCopyDetailToUSB(); });
     ui.onClick('BTN_DET_SEND', function () { return self.onSendDetailFile(); });
     ui.onClick('BTN_DET_DELETE', function () { return self.onDeleteDetailFile(); });
-
-    // App Files Picker sub-screen
-    for (var ai = 0; ai < PAGE_SIZE; ai++) {
-        (function (idx) {
-            ui.onClick('PAPP_SLOT_' + idx, function () { return self.onAppPickSlotClick(idx); });
-        })(ai);
-    }
-    ui.onClick('PAPP_PREV', function () {
-        if (self.appPickPage > 0) { self.appPickPage--; self.renderAppPicker(); }
-    });
-    ui.onClick('PAPP_NEXT', function () {
-        var maxP = Math.max(0, Math.ceil(self.outboxItems.length / PAGE_SIZE) - 1);
-        if (self.appPickPage < maxP) { self.appPickPage++; self.renderAppPicker(); }
-    });
 
     // USB Drive Picker sub-screen
     ui.onClick('PUSB_UP', function () { return self.onUsbUp(); });
@@ -220,6 +274,36 @@ LocalSendUIController.prototype.init = function () {
         })(ti);
     }
 
+    // Session Diagnostics sub-screen
+    ui.onClick('BTN_DIAG_REFRESH', function () { return self.refreshDiagnostics(); });
+    ui.onClick('BTN_DIAG_RESET', function () { return self.onForceResetSession(); });
+
+    // Visibility listener: release idle sessions when user leaves MGU LocalSend (e.g. for Navigation),
+    // while allowing an in-flight inbound transfer to finish cleanly in the background (ifIdle: true).
+    if (typeof ui.onVisible === 'function') {
+        ui.onVisible(function (_stateName, on) {
+            if (on) {
+                if (self._bgTimer) {
+                    clearTimeout(self._bgTimer);
+                    self._bgTimer = null;
+                }
+                if (self.activeTab === 'send' && self.connected && !self.sendDiscoveryLease) {
+                    self.startSendDiscovery();
+                }
+                self.render();
+                return;
+            }
+            if (self._bgTimer) clearTimeout(self._bgTimer);
+            self._bgTimer = setTimeout(function () {
+                self._bgTimer = null;
+                if (!self.isAnyScreenVisible()) {
+                    self.onAppBackgrounded();
+                }
+            }, 200);
+            if (self._bgTimer && self._bgTimer.unref) self._bgTimer.unref();
+        });
+    }
+
     // Client event subscriptions
     this.client.on('connected', function () {
         self.connected = true;
@@ -235,8 +319,10 @@ LocalSendUIController.prototype.init = function () {
     this.client.on('state', function (st) {
         self.connected = true;
         self.state = st;
-        if (!st || !st.active) {
+        if (!st || (!st.receiving && !st.draining)) {
             self.receiveExplicitActive = false;
+        }
+        if (!st || !st.discovering) {
             self.sendDiscoveryLease = false;
         }
         self.handleIncomingStateChange(st);
@@ -245,16 +331,65 @@ LocalSendUIController.prototype.init = function () {
     this.client.on('transfer_done', function (ev) {
         self.handleTransferDone(ev);
     });
+    this.client.on('receive_revoked', function (ev) {
+        self.receiveExplicitActive = false;
+        if (self.state) {
+            self.state = Object.assign({}, self.state, {
+                receiving: false,
+                draining: false,
+                receiveOwner: (ev && ev.reason === 'preempted') ? 'other' : 'none',
+                remainingSec: 0,
+                pendingIncoming: null
+            });
+        }
+        if (self.popupOpen) {
+            self.popupOpen = false;
+            self.lastPromptedTransferId = null;
+            self.ui.close('INCOMING_POPUP');
+        }
+        if (ev && ev.reason === 'preempted') {
+            self.setReceiveNotice('Receiving switched to another app.');
+        } else {
+            self.setReceiveNotice('Receiving session ended.');
+        }
+        self.render();
+    });
 
     this.syncToolbarSelection();
     this.render();
 };
 
+LocalSendUIController.prototype.onAppBackgrounded = function () {
+    var self = this;
+    if (this.popupOpen) {
+        this.popupOpen = false;
+        this.lastPromptedTransferId = null;
+        this.ui.close('INCOMING_POPUP');
+    }
+    this.closeStatusPopup();
+    if (!this.connected) return Promise.resolve();
+
+    var tasks = [];
+    var hasOut = !!(this.state && this.state.activeTransfer && this.state.activeTransfer.direction === 'out');
+    if (this.sendDiscoveryLease && !hasOut) {
+        this.sendDiscoveryLease = false;
+        tasks.push(this.client.stopDiscovery().then(function (r) {
+            if (r && r.state) self.state = r.state;
+        }).catch(function () {}));
+    }
+    var ownsRcv = !!(this.state && this.state.receiving && this.state.receiveOwner === 'self');
+    if (ownsRcv || this.receiveExplicitActive) {
+        this.receiveExplicitActive = false;
+        tasks.push(this.client.stopReceive({ ifIdle: true }).then(function (r) {
+            if (r && r.state) self.state = r.state;
+        }).catch(function () {}));
+    }
+    return Promise.all(tasks);
+};
+
 LocalSendUIController.prototype.syncToolbarSelection = function () {
     var self = this;
     var tab = this.activeTab;
-    // Update ToolbarIcon in-place on the 3 fixed buttons without ever toggling Visible,
-    // so BMW's toolBar never reorders Send / Settings.
     var desired = [
         ['TB_RECEIVE', tab === 'receive' ? 'tab_receive_active.png' : 'tab_receive.png'],
         ['TB_SEND', tab === 'send' ? 'tab_send_active.png' : 'tab_send.png'],
@@ -281,17 +416,19 @@ LocalSendUIController.prototype.switchTab = function (tab) {
     this.syncToolbarSelection();
 
     if (tab === 'send') {
-        this.refreshListsForSend();
-        if (this.connected && this.state && !this.state.active) {
+        this.refreshLocalStorage();
+        this.refreshUsbDrives();
+        if (this.connected && !this.sendDiscoveryLease) {
             this.startSendDiscovery();
         }
-    } else if (prev === 'send' && this.sendDiscoveryLease && !this.receiveExplicitActive) {
-        // Leave Send tab without an explicit Receive session -> go back offline immediately.
-        var hasTransfer = !!(this.state && this.state.activeTransfer);
-        if (!hasTransfer && this.connected) {
+    } else if (prev === 'send' && this.sendDiscoveryLease) {
+        var hasOutTransfer = !!(this.state && this.state.activeTransfer && this.state.activeTransfer.direction === 'out');
+        if (!hasOutTransfer && this.connected) {
             this.sendDiscoveryLease = false;
-            this.client.stopSharing().catch(function () {});
+            this.client.stopDiscovery().catch(function () {});
         }
+    } else if (tab === 'receive' || tab === 'settings') {
+        this.refreshLocalStorage();
     }
 
     this.render();
@@ -301,7 +438,7 @@ LocalSendUIController.prototype.startSendDiscovery = function () {
     var self = this;
     if (!this.connected) return Promise.resolve();
     this.sendDiscoveryLease = true;
-    return this.client.startSharing(120, 'oneshot').then(function (resp) {
+    return this.client.startDiscovery(180).then(function (resp) {
         if (resp && resp.state) self.state = resp.state;
         self.render();
     }).catch(function (err) {
@@ -309,23 +446,6 @@ LocalSendUIController.prototype.startSendDiscovery = function () {
         self.setSendNotice(friendlyError(err));
         self.render();
     });
-};
-
-LocalSendUIController.prototype.refreshListsForSend = function () {
-    var self = this;
-    if (!this.connected) return;
-    this.client.listOutbox().then(function (r) {
-        self.outboxItems = (r && r.items) || [];
-        self.renderMain();
-    }).catch(function () {});
-    this.client.listInbox().then(function (r) {
-        self.inboxItems = (r && r.items) || [];
-        self.renderMain();
-    }).catch(function () {});
-    this.client.listUSB().then(function (r) {
-        self.usbDrives = (r && r.usbDrives) || [];
-        self.renderMain();
-    }).catch(function () {});
 };
 
 LocalSendUIController.prototype.closeStatusPopup = function () {
@@ -338,7 +458,7 @@ LocalSendUIController.prototype.closeStatusPopup = function () {
 
 LocalSendUIController.prototype.showStatusPopup = function (title, msg) {
     var self = this;
-    if (!msg || this.popupOpen) return Promise.resolve();
+    if (!msg || this.popupOpen || !this.isAnyScreenVisible()) return Promise.resolve();
     if (this.statusPopupTimer) {
         clearTimeout(this.statusPopupTimer);
         this.statusPopupTimer = null;
@@ -407,25 +527,31 @@ LocalSendUIController.prototype.handleIncomingStateChange = function (st) {
 LocalSendUIController.prototype.handleTransferDone = function (ev) {
     if (!ev || !ev.transfer) return;
     var tr = ev.transfer;
-    var self = this;
     if (tr.direction === 'in') {
         if (tr.state === 'done') {
-            var count = (ev.items && ev.items.length) || tr.filesDone || 1;
+            if (Array.isArray(ev.files) && ev.files.length) {
+                this.files.recordDelivered(ev.files);
+            }
+            this.refreshLocalStorage();
+            var count = (ev.files && ev.files.length) || tr.filesDone || 1;
+            var firstFile = (ev.files && ev.files[0] && ev.files[0].fileName) || tr.currentFile || 'file';
             var msg = count === 1
-                ? 'Saved ' + (tr.currentFile || 'file') + ' to Received Files'
+                ? 'Saved ' + firstFile + ' to Received Files'
                 : 'Saved ' + count + ' files to Received Files';
             this.setReceiveNotice(msg);
-            this.showStatusPopup('File Received', msg);
-            this.client.listInbox().then(function (r) {
-                self.inboxItems = (r && r.items) || [];
-                self.render();
-            }).catch(function () {});
+            this.showStatusPopup(count > 1 ? 'Files Received' : 'File Received', msg);
+        } else if (tr.state === 'cancelled') {
+            this.setReceiveNotice('Transfer cancelled');
         } else if (tr.error) {
             this.setReceiveNotice(friendlyError(tr.error));
         }
     } else if (tr.direction === 'out') {
         if (!this.ownOutboundSend) return;
         this.ownOutboundSend = false;
+        if (this.activeTab !== 'send' && this.sendDiscoveryLease && this.connected) {
+            this.sendDiscoveryLease = false;
+            this.client.stopDiscovery().catch(function () {});
+        }
         if (tr.state === 'done') {
             var outCount = Number(tr.filesDone) || Number(tr.filesTotal) || 1;
             var okMsg = outCount > 1
@@ -451,11 +577,11 @@ LocalSendUIController.prototype.onToggleReceive = function () {
         this.renderMain();
         return Promise.resolve();
     }
-    var active = !!(this.state && this.state.active && this.receiveExplicitActive);
-    if (active || (this.state && this.state.active && this.state.remainingSec > 0)) {
+    var st = this.state;
+    var ownsRcv = !!(st && (st.receiving || st.draining) && st.receiveOwner === 'self');
+    if (ownsRcv || this.receiveExplicitActive) {
         this.receiveExplicitActive = false;
-        this.sendDiscoveryLease = false;
-        return this.client.stopSharing().then(function (r) {
+        return this.client.stopReceive({ ifIdle: false }).then(function (r) {
             if (r && r.state) self.state = r.state;
             self.setReceiveNotice('');
             self.render();
@@ -464,9 +590,18 @@ LocalSendUIController.prototype.onToggleReceive = function () {
             self.render();
         });
     }
-    var dur = (this.state && this.state.autoOffSec) || 300;
+    if (st && st.busy) {
+        this.setReceiveNotice('Another transfer is in progress. Wait for it to finish and try again.');
+        this.renderMain();
+        return Promise.resolve();
+    }
+    var dur = this.getAutoOffSec();
     this.receiveExplicitActive = true;
-    return this.client.startSharing(dur, 'window').then(function (r) {
+    return this.client.startReceive({
+        durationSec: dur,
+        destSubdir: 'received',
+        appName: 'LocalSend'
+    }).then(function (r) {
         if (r && r.state) self.state = r.state;
         self.setReceiveNotice('');
         self.render();
@@ -499,7 +634,11 @@ LocalSendUIController.prototype.onCancelTransfer = function () {
     return this.client.cancelTransfer().then(function (r) {
         if (r && r.state) self.state = r.state;
         self.render();
-    }).catch(function () {});
+    }).catch(function (err) {
+        if (self.activeTab === 'send') self.setSendNotice(friendlyError(err));
+        else self.setReceiveNotice(friendlyError(err));
+        self.render();
+    });
 };
 
 LocalSendUIController.prototype.onRefreshPeers = function () {
@@ -529,12 +668,12 @@ LocalSendUIController.prototype.onPeerClick = function (idx) {
     var peer = peers[idx];
     if (!peer) return Promise.resolve();
     if (!this.sendSelection) {
-        this.setSendNotice('Select a file from App Files or USB Drive first.');
+        this.setSendNotice('Select a file from USB Drive or Received Files first.');
         this.renderMain();
         return Promise.resolve();
     }
-    if (this.state && this.state.activeTransfer) {
-        this.setSendNotice('Wait for the current transfer to finish.');
+    if (this.state && (this.state.activeTransfer || this.state.busy)) {
+        this.setSendNotice('Another transfer is in progress. Wait for it to finish and try again.');
         this.renderMain();
         return Promise.resolve();
     }
@@ -543,18 +682,7 @@ LocalSendUIController.prototype.onPeerClick = function (idx) {
     this.setSendNotice('Sending ' + sel.name + ' to ' + peer.alias + '...');
     this.renderMain();
 
-    var p;
-    if (sel.source === 'outbox') {
-        p = this.client.sendOutbox(peer.id, sel.id);
-    } else if (sel.source === 'inbox') {
-        p = this.client.sendInbox(peer.id, sel.id);
-    } else if (sel.source === 'usb') {
-        p = this.client.sendUSB(peer.id, sel.drive, sel.relPath);
-    } else {
-        this.ownOutboundSend = false;
-        return Promise.resolve();
-    }
-    return p.then(function (r) {
+    return this.client.sendFile(peer.id, sel.path, { title: sel.name }).then(function (r) {
         if (r && r.state) self.state = r.state;
         self.renderMain();
     }).catch(function (err) {
@@ -564,27 +692,16 @@ LocalSendUIController.prototype.onPeerClick = function (idx) {
     });
 };
 
-// --- Received Files & File Details ---
+// --- Received Files & File Details (Direct Node fs) ---
 
 LocalSendUIController.prototype.openReceivedFiles = function (pickerMode) {
-    var self = this;
     this.inboxPickerMode = !!pickerMode;
     this.inboxPage = 0;
     this.confirmKey = null;
-    if (!this.connected) {
-        this.inboxItems = [];
-        this.renderReceivedFiles();
-        return this.ui.open('RECEIVED_FILES');
-    }
-    return this.client.listInbox().then(function (r) {
-        self.inboxItems = (r && r.items) || [];
-        self.renderReceivedFiles();
-        return self.ui.open('RECEIVED_FILES');
-    }).catch(function () {
-        self.inboxItems = [];
-        self.renderReceivedFiles();
-        return self.ui.open('RECEIVED_FILES');
-    });
+    this.refreshLocalStorage();
+    this.refreshUsbDrives();
+    this.renderReceivedFiles();
+    return this.ui.open('RECEIVED_FILES');
 };
 
 LocalSendUIController.prototype.onInboxSlotClick = function (idx) {
@@ -593,8 +710,7 @@ LocalSendUIController.prototype.onInboxSlotClick = function (idx) {
 
     if (this.inboxPickerMode) {
         this.sendSelection = {
-            source: 'inbox',
-            id: item.id,
+            path: item.path,
             name: item.fileName,
             size: item.size,
             sourceLabel: 'Received Files'
@@ -609,52 +725,51 @@ LocalSendUIController.prototype.onInboxSlotClick = function (idx) {
     this.selectedInboxItem = item;
     this.detailStatus = '';
     this.confirmKey = null;
+    this.refreshUsbDrives();
     this.renderFileDetails();
     return this.ui.open('FILE_DETAILS');
 };
 
 LocalSendUIController.prototype.onClearInbox = function () {
-    var self = this;
     if (!this.inboxItems.length) return Promise.resolve();
     if (!this.armConfirm('clear_inbox')) return Promise.resolve();
-    return this.client.clearInbox().then(function () {
-        self.inboxItems = [];
-        self.inboxPage = 0;
-        self.renderReceivedFiles();
-        self.renderMain();
-    }).catch(function () {});
+    this.files.clearReceived();
+    this.refreshLocalStorage();
+    this.inboxPage = 0;
+    if (this.sendSelection && this.sendSelection.sourceLabel === 'Received Files') {
+        this.sendSelection = null;
+    }
+    this.renderReceivedFiles();
+    this.renderMain();
+    return Promise.resolve();
 };
 
 LocalSendUIController.prototype.onCopyDetailToUSB = function () {
-    var self = this;
     var item = this.selectedInboxItem;
-    if (!item || !this.connected) return Promise.resolve();
-    var drives = (this.state && this.state.usbDrives) || this.usbDrives || [];
-    if (!drives.length) {
+    if (!item) return Promise.resolve();
+    this.refreshUsbDrives();
+    if (!this.usbDrives.length) {
         this.detailStatus = 'Insert a USB drive first to copy this file.';
         this.renderFileDetails();
         return Promise.resolve();
     }
-    var drive = drives[0].name;
-    this.detailStatus = 'Copying to ' + drive + '...';
+    var drive = this.usbDrives[0].name;
+    try {
+        var res = this.files.copyReceivedToUsb(item.fileName, drive);
+        this.detailStatus = 'Saved to ' + res.displayPath;
+        this.showStatusPopup('Copied to USB Drive', 'Saved ' + res.fileName + ' to ' + drive + '/LocalSend');
+    } catch (err) {
+        this.detailStatus = friendlyError(err);
+    }
     this.renderFileDetails();
-    return this.client.exportInboxToUSB(item.id, drive).then(function (r) {
-        var dest = (r && r.destPath) ? r.destPath : (drive + '/LocalSend/' + item.fileName);
-        self.detailStatus = 'Copied to ' + dest;
-        self.showStatusPopup('Copied to USB Drive', 'Saved ' + item.fileName + ' to ' + drive + '/LocalSend');
-        self.renderFileDetails();
-    }).catch(function (err) {
-        self.detailStatus = friendlyError(err);
-        self.renderFileDetails();
-    });
+    return Promise.resolve();
 };
 
 LocalSendUIController.prototype.onSendDetailFile = function () {
     var item = this.selectedInboxItem;
     if (!item) return Promise.resolve();
     this.sendSelection = {
-        source: 'inbox',
-        id: item.id,
+        path: item.path,
         name: item.fileName,
         size: item.size,
         sourceLabel: 'Received Files'
@@ -667,103 +782,49 @@ LocalSendUIController.prototype.onSendDetailFile = function () {
 };
 
 LocalSendUIController.prototype.onDeleteDetailFile = function () {
-    var self = this;
     var item = this.selectedInboxItem;
-    if (!item || !this.connected) return Promise.resolve();
-    if (!this.armConfirm('delete_file_' + item.id)) return Promise.resolve();
-    return this.client.deleteInbox(item.id).then(function () {
-        self.selectedInboxItem = null;
-        if (self.sendSelection && self.sendSelection.source === 'inbox' && self.sendSelection.id === item.id) {
-            self.sendSelection = null;
-        }
-        return self.client.listInbox();
-    }).then(function (r) {
-        self.inboxItems = (r && r.items) || [];
-        self.ui.close('FILE_DETAILS');
-        self.renderReceivedFiles();
-        self.renderMain();
-    }).catch(function (err) {
-        self.detailStatus = friendlyError(err);
-        self.renderFileDetails();
-    });
-};
-
-// --- Send Pickers (App Files & USB Drive) ---
-
-LocalSendUIController.prototype.openAppPicker = function () {
-    var self = this;
-    this.appPickPage = 0;
-    if (!this.connected) {
-        this.outboxItems = [];
-        this.renderAppPicker();
-        return this.ui.open('PICK_APP_FILES');
-    }
-    return this.client.listOutbox().then(function (r) {
-        self.outboxItems = (r && r.items) || [];
-        self.renderAppPicker();
-        return self.ui.open('PICK_APP_FILES');
-    }).catch(function () {
-        self.outboxItems = [];
-        self.renderAppPicker();
-        return self.ui.open('PICK_APP_FILES');
-    });
-};
-
-LocalSendUIController.prototype.onAppPickSlotClick = function (idx) {
-    var item = this.outboxItems[this.appPickPage * PAGE_SIZE + idx];
     if (!item) return Promise.resolve();
-    this.sendSelection = {
-        source: 'outbox',
-        id: item.id,
-        name: item.title || item.fileName,
-        size: item.size,
-        sourceLabel: 'App Files'
-    };
-    this.setSendNotice('');
-    this.ui.close('PICK_APP_FILES');
-    this.renderMain();
+    if (!this.armConfirm('delete_file_' + item.fileName)) return Promise.resolve();
+    try {
+        this.files.deleteReceived(item.fileName);
+        this.selectedInboxItem = null;
+        if (this.sendSelection && this.sendSelection.path === item.path) {
+            this.sendSelection = null;
+        }
+        this.refreshLocalStorage();
+        this.ui.close('FILE_DETAILS');
+        this.renderReceivedFiles();
+        this.renderMain();
+    } catch (err) {
+        this.detailStatus = friendlyError(err);
+        this.renderFileDetails();
+    }
     return Promise.resolve();
 };
 
+// --- USB Drive Picker (Direct Node fs) ---
+
 LocalSendUIController.prototype.openUsbPicker = function () {
-    var self = this;
     this.usbPage = 0;
     this.usbDrive = null;
     this.usbRelPath = '';
     this.usbEntries = [];
-    if (!this.connected) {
-        this.usbDrives = [];
+    this.refreshUsbDrives();
+    if (this.usbDrives.length === 1) {
+        this.browseUsbDir(this.usbDrives[0].name, '');
+    } else {
         this.renderUsbPicker();
-        return this.ui.open('PICK_USB_FILES');
     }
-    return this.client.listUSB().then(function (r) {
-        self.usbDrives = (r && r.usbDrives) || [];
-        if (self.usbDrives.length === 1) {
-            return self.browseUsbDir(self.usbDrives[0].name, '').then(function () {
-                return self.ui.open('PICK_USB_FILES');
-            });
-        }
-        self.renderUsbPicker();
-        return self.ui.open('PICK_USB_FILES');
-    }).catch(function () {
-        self.usbDrives = [];
-        self.renderUsbPicker();
-        return self.ui.open('PICK_USB_FILES');
-    });
+    return this.ui.open('PICK_USB_FILES');
 };
 
 LocalSendUIController.prototype.browseUsbDir = function (drive, relPath) {
-    var self = this;
     this.usbDrive = drive;
     this.usbRelPath = relPath || '';
     this.usbPage = 0;
-    return this.client.browseUSB(drive, this.usbRelPath).then(function (r) {
-        self.usbEntries = (r && r.entries) || [];
-        self.renderUsbPicker();
-    }).catch(function () {
-        self.usbEntries = [];
-        self.renderUsbPicker();
-    });
+    this.usbEntries = this.files.browseUsb(drive, this.usbRelPath);
+    this.renderUsbPicker();
+    return Promise.resolve();
 };
 
 LocalSendUIController.prototype.onUsbUp = function () {
@@ -794,9 +855,7 @@ LocalSendUIController.prototype.onUsbSlotClick = function (idx) {
         return this.browseUsbDir(this.usbDrive, entry.relPath);
     }
     this.sendSelection = {
-        source: 'usb',
-        drive: this.usbDrive,
-        relPath: entry.relPath,
+        path: entry.fullPath,
         name: entry.name,
         size: entry.size,
         sourceLabel: 'USB (' + this.usbDrive + ')'
@@ -807,7 +866,7 @@ LocalSendUIController.prototype.onUsbSlotClick = function (idx) {
     return Promise.resolve();
 };
 
-// --- Settings & About ---
+// --- Settings, Diagnostics & About ---
 
 LocalSendUIController.prototype.onNewRandomName = function () {
     var self = this;
@@ -819,22 +878,19 @@ LocalSendUIController.prototype.onNewRandomName = function () {
 };
 
 LocalSendUIController.prototype.onCycleTimer = function () {
-    var self = this;
-    if (!this.connected) return Promise.resolve();
-    var cur = (this.state && this.state.autoOffSec) || 300;
+    var cur = this.getAutoOffSec();
     var idx = TIMER_CHOICES.indexOf(cur);
     var next = TIMER_CHOICES[(idx + 1) % TIMER_CHOICES.length];
-    return this.client.setSettings({ autoOffSec: next }).then(function (r) {
-        if (r && r.state) self.state = r.state;
-        self.render();
-    }).catch(function () {});
+    this.setAutoOffSec(next);
+    this.render();
+    return Promise.resolve();
 };
 
 LocalSendUIController.prototype.onToggleAutoAccept = function () {
     var self = this;
     if (!this.connected) return Promise.resolve();
     var next = !(this.state && this.state.autoAcceptTrusted);
-    return this.client.setSettings({ autoAcceptTrusted: next }).then(function (r) {
+    return this.client.setAutoAccept(next).then(function (r) {
         if (r && r.state) self.state = r.state;
         self.render();
     }).catch(function () {});
@@ -860,21 +916,61 @@ LocalSendUIController.prototype.onForgetTrustedSlot = function (idx) {
 };
 
 LocalSendUIController.prototype.onClearAllStorage = function () {
+    this.refreshLocalStorage();
+    if (!this.inboxItems.length) return Promise.resolve();
+    if (!this.armConfirm('clear_all')) return Promise.resolve();
+    this.files.clearReceived();
+    this.refreshLocalStorage();
+    if (this.sendSelection && this.sendSelection.sourceLabel === 'Received Files') {
+        this.sendSelection = null;
+    }
+    this.showStatusPopup('Storage Cleared', 'All received files have been removed.');
+    this.render();
+    return Promise.resolve();
+};
+
+LocalSendUIController.prototype.openDiagnostics = function () {
+    var self = this;
+    this.confirmKey = null;
+    this.diagNotice = '';
+    this.renderDiagnostics();
+    return this.refreshDiagnostics().then(function () {
+        return self.ui.open('DIAGNOSTICS');
+    });
+};
+
+LocalSendUIController.prototype.refreshDiagnostics = function () {
+    var self = this;
+    if (!this.connected) {
+        this.diagSnapshot = null;
+        this.renderDiagnostics();
+        return Promise.resolve();
+    }
+    return this.client.debugStatus().then(function (r) {
+        self.diagSnapshot = (r && r.debug) || null;
+        self.renderDiagnostics();
+    }).catch(function (err) {
+        self.diagNotice = friendlyError(err);
+        self.renderDiagnostics();
+    });
+};
+
+LocalSendUIController.prototype.onForceResetSession = function () {
     var self = this;
     if (!this.connected) return Promise.resolve();
-    var st = this.state && this.state.storage;
-    if (!st || (st.inboxCount === 0 && st.outboxCount === 0)) return Promise.resolve();
-    if (!this.armConfirm('clear_all')) return Promise.resolve();
-    return this.client.clearAll('all').then(function (r) {
+    if (!this.armConfirm('diag_reset')) return Promise.resolve();
+    return this.client.debugForceReset().then(function (r) {
         if (r && r.state) self.state = r.state;
-        self.inboxItems = [];
-        self.outboxItems = [];
-        if (self.sendSelection && self.sendSelection.source !== 'usb') {
-            self.sendSelection = null;
-        }
-        self.showStatusPopup('Storage Cleared', 'All received and queued files have been removed.');
+        self.diagSnapshot = (r && r.debug) || null;
+        self.receiveExplicitActive = false;
+        self.sendDiscoveryLease = false;
+        self.ownOutboundSend = false;
+        self.diagNotice = 'All active sessions have been reset.';
         self.render();
-    }).catch(function () {});
+    }).catch(function (err) {
+        self.diagNotice = friendlyError(err);
+        self.renderDiagnostics();
+    });
 };
 
 LocalSendUIController.prototype.openAbout = function () {
@@ -887,12 +983,21 @@ LocalSendUIController.prototype.openAbout = function () {
 LocalSendUIController.prototype.onVehicleSleep = function () {
     this.receiveExplicitActive = false;
     this.sendDiscoveryLease = false;
+    if (this._bgTimer) {
+        clearTimeout(this._bgTimer);
+        this._bgTimer = null;
+    }
     if (this.statusPopupTimer) {
         clearTimeout(this.statusPopupTimer);
         this.statusPopupTimer = null;
     }
-    if (this.connected && this.state && this.state.active) {
-        this.client.stopSharing().catch(function () {});
+    if (this.connected) {
+        if (this.state && (this.state.receiving || this.state.draining) && this.state.receiveOwner === 'self') {
+            this.client.stopReceive({ ifIdle: false }).catch(function () {});
+        }
+        if (this.state && this.state.discovering) {
+            this.client.stopDiscovery().catch(function () {});
+        }
     }
 };
 
@@ -903,9 +1008,9 @@ LocalSendUIController.prototype.render = function () {
     if (this.popupOpen) this.renderIncomingPopup();
     if (this.ui.isVisible && this.ui.isVisible('RECEIVED_FILES')) this.renderReceivedFiles();
     if (this.ui.isVisible && this.ui.isVisible('FILE_DETAILS')) this.renderFileDetails();
-    if (this.ui.isVisible && this.ui.isVisible('PICK_APP_FILES')) this.renderAppPicker();
     if (this.ui.isVisible && this.ui.isVisible('PICK_USB_FILES')) this.renderUsbPicker();
     if (this.ui.isVisible && this.ui.isVisible('TRUSTED_DEVICES')) this.renderTrustedDevices();
+    if (this.ui.isVisible && this.ui.isVisible('DIAGNOSTICS')) this.renderDiagnostics();
     if (this.ui.isVisible && this.ui.isVisible('ABOUT')) this.renderAbout();
 };
 
@@ -914,7 +1019,6 @@ LocalSendUIController.prototype.renderMain = function () {
     var st = this.state;
     var tab = this.activeTab;
 
-    // Titlebar reflects the active section
     var titleSuffix = tab === 'send' ? 'Send' : (tab === 'settings' ? 'Settings' : 'Receive');
     ui.text('MAIN_TITLE', 'MGU LocalSend - ' + titleSuffix);
 
@@ -933,6 +1037,8 @@ LocalSendUIController.prototype.renderMain = function () {
     var tr = st && st.activeTransfer;
     var incomingTr = tr && tr.direction === 'in' ? tr : null;
     var pend = st && st.pendingIncoming;
+    var inCount = this.inboxItems.length;
+    var inBytes = this.inboxTotalBytes;
 
     if (showRcv) {
         ui.text('RCV_HDR', 'Receive');
@@ -942,13 +1048,13 @@ LocalSendUIController.prototype.renderMain = function () {
             ui.cells('BTN_TOGGLE_RCV', 0, { Text1stRow: 'Start Receiving', Text2ndRow: 'Service unavailable' });
             ui.visible('BTN_OPEN_INCOMING', false);
             ui.visible('BTN_CANCEL_RCV', false);
-            ui.cells('BTN_RECEIVED_FILES', 0, { Text1stRow: 'Received Files', Text2ndRow: 'Unavailable' });
         } else {
             var alias = st.alias || 'My BMW';
-            var timerStr = formatTimerLabel(st.autoOffSec || 300);
-            var isDiscoverable = !!(st.active && (this.receiveExplicitActive || st.remainingSec > 0));
+            var timerStr = formatTimerLabel(this.getAutoOffSec());
+            var isReceiving = !!(st.receiving && st.receiveOwner === 'self');
+            var isDraining = !!(st.draining && st.receiveOwner === 'self');
 
-            if (isDiscoverable) {
+            if (isReceiving) {
                 var cd = st.remainingSec > 0 ? ' (' + formatCountdown(st.remainingSec) + ' left)' : '';
                 ui.text('RCV_STATUS', 'Discoverable' + cd + '  -  Car name: ' + alias);
                 if (incomingTr) {
@@ -960,14 +1066,34 @@ LocalSendUIController.prototype.renderMain = function () {
                     ui.text('RCV_HINT', 'Open LocalSend on your phone or laptop on car Wi-Fi and choose ' + alias + '.');
                 }
                 ui.cells('BTN_TOGGLE_RCV', 0, { Text1stRow: 'Stop Receiving', Text2ndRow: 'Go offline now' });
+            } else if (isDraining) {
+                ui.text('RCV_STATUS', 'Finishing transfer  -  Car name: ' + alias);
+                if (incomingTr) {
+                    ui.text('RCV_HINT', 'Receiving ' + (incomingTr.currentFile || 'file') + ' from ' +
+                        (incomingTr.peerAlias || 'device') + ' (' + (incomingTr.percent || 0) + '%)');
+                } else {
+                    ui.text('RCV_HINT', 'Completing active file transfer...');
+                }
+                ui.cells('BTN_TOGGLE_RCV', 0, { Text1stRow: 'Stop Receiving', Text2ndRow: 'Cancel transfer and go offline' });
             } else {
-                ui.text('RCV_STATUS', 'Offline  -  Car name: ' + alias);
+                ui.text('RCV_STATUS', (st.busy ? 'Busy' : 'Offline') + '  -  Car name: ' + alias);
                 if (rcvNotice) {
                     ui.text('RCV_HINT', rcvNotice);
+                } else if (st.busy) {
+                    ui.text('RCV_HINT', 'Another app is currently transferring files. Wait for it to finish before receiving.');
+                } else if (st.receiveOwner === 'other') {
+                    ui.text('RCV_HINT', 'Another app is waiting to receive files. Start receiving here to switch to MGU LocalSend.');
                 } else {
                     ui.text('RCV_HINT', 'Turn on receiving when ready to accept files. Turns off automatically after ' + timerStr + '.');
                 }
-                ui.cells('BTN_TOGGLE_RCV', 0, { Text1stRow: 'Start Receiving', Text2ndRow: 'Discoverable for ' + timerStr });
+                ui.cells('BTN_TOGGLE_RCV', 0, {
+                    Text1stRow: 'Start Receiving',
+                    Text2ndRow: st.busy
+                        ? 'Unavailable during another transfer'
+                        : (st.receiveOwner === 'other'
+                            ? 'Switch receiving here for ' + timerStr
+                            : 'Discoverable for ' + timerStr)
+                });
             }
 
             ui.visible('BTN_OPEN_INCOMING', !!pend);
@@ -980,16 +1106,14 @@ LocalSendUIController.prototype.renderMain = function () {
             }
 
             ui.visible('BTN_CANCEL_RCV', !!incomingTr);
-
-            var inCount = (st.storage && st.storage.inboxCount) || 0;
-            var inBytes = (st.storage && st.storage.inboxBytes) || 0;
-            ui.cells('BTN_RECEIVED_FILES', 0, {
-                Text1stRow: 'Received Files',
-                Text2ndRow: inCount > 0
-                    ? inCount + (inCount === 1 ? ' file' : ' files') + ' - ' + formatBytes(inBytes)
-                    : 'No received files yet'
-            });
         }
+
+        ui.cells('BTN_RECEIVED_FILES', 0, {
+            Text1stRow: 'Received Files',
+            Text2ndRow: inCount > 0
+                ? inCount + (inCount === 1 ? ' file' : ' files') + ' - ' + formatBytes(inBytes)
+                : 'No received files yet'
+        });
     } else {
         ui.visible('BTN_OPEN_INCOMING', false);
         ui.visible('BTN_CANCEL_RCV', false);
@@ -997,8 +1121,8 @@ LocalSendUIController.prototype.renderMain = function () {
 
     // --- 2. SEND PANE ---
     ui.visible('SND_SEL_HDR', showSnd);
-    ui.visible('BTN_PICK_APP', showSnd);
     ui.visible('BTN_PICK_USB', showSnd);
+    ui.visible('BTN_PICK_RCV', showSnd);
     ui.visible('SND_SEP', showSnd);
     ui.visible('SND_DEV_HDR', showSnd);
     ui.visible('BTN_SND_REFRESH', showSnd);
@@ -1015,15 +1139,7 @@ LocalSendUIController.prototype.renderMain = function () {
                 ' (' + formatBytes(this.sendSelection.size) + ' - ' + this.sendSelection.sourceLabel + ')');
         }
 
-        var outCount = (st && st.storage && st.storage.outboxCount) || this.outboxItems.length || 0;
-        ui.cells('BTN_PICK_APP', 0, {
-            Text1stRow: 'Select from App Files',
-            Text2ndRow: outCount > 0
-                ? outCount + (outCount === 1 ? ' file ready' : ' files ready')
-                : 'No app files queued'
-        });
-
-        var drives = (st && st.usbDrives) || this.usbDrives || [];
+        var drives = this.usbDrives || [];
         ui.cells('BTN_PICK_USB', 0, {
             Text1stRow: 'Select from USB Drive',
             Text2ndRow: drives.length > 0
@@ -1031,14 +1147,12 @@ LocalSendUIController.prototype.renderMain = function () {
                 : 'No USB drive inserted'
         });
 
-        var rcvCount = (st && st.storage && st.storage.inboxCount) || this.inboxItems.length || 0;
-        ui.visible('BTN_PICK_RCV', rcvCount > 0);
-        if (rcvCount > 0) {
-            ui.cells('BTN_PICK_RCV', 0, {
-                Text1stRow: 'Select from Received Files',
-                Text2ndRow: rcvCount + (rcvCount === 1 ? ' file available' : ' files available')
-            });
-        }
+        ui.cells('BTN_PICK_RCV', 0, {
+            Text1stRow: 'Select from Received Files',
+            Text2ndRow: inCount > 0
+                ? inCount + (inCount === 1 ? ' file available' : ' files available')
+                : 'No received files yet'
+        });
 
         var peers = (st && st.peers) || [];
         ui.text('SND_DEV_HDR', peers.length > 0 ? 'Nearby Devices (' + peers.length + ' found)' : 'Nearby Devices');
@@ -1055,6 +1169,8 @@ LocalSendUIController.prototype.renderMain = function () {
             }
         } else if (sndNotice) {
             statusLine = sndNotice;
+        } else if (st && st.busy) {
+            statusLine = 'Another transfer is in progress. Wait for it to finish before sending.';
         }
         ui.visible('SND_TR_STATUS', !!statusLine);
         if (statusLine) ui.text('SND_TR_STATUS', statusLine);
@@ -1083,7 +1199,6 @@ LocalSendUIController.prototype.renderMain = function () {
         }
     } else {
         ui.visible('SND_SELECTED', false);
-        ui.visible('BTN_PICK_RCV', false);
         ui.visible('SND_TR_STATUS', false);
         ui.visible('BTN_SND_CANCEL', false);
         ui.visible('SND_PEER_EMPTY', false);
@@ -1097,16 +1212,15 @@ LocalSendUIController.prototype.renderMain = function () {
     ui.visible('SET_AUTO_ACCEPT', showSet);
     ui.visible('SET_TRUSTED', showSet);
     ui.visible('SET_STORAGE', showSet);
+    ui.visible('SET_DIAG', showSet);
     ui.visible('SET_ABOUT', showSet);
 
     if (showSet) {
         ui.text('SET_HDR', 'Settings');
         var curAlias = (st && st.alias) || 'Unavailable';
-        var curTimer = formatTimerLabel((st && st.autoOffSec) || 300);
+        var curTimer = formatTimerLabel(this.getAutoOffSec());
         var autoAcc = !!(st && st.autoAcceptTrusted);
         var trustedCount = (st && st.trusted && st.trusted.length) || 0;
-        var usedB = (st && st.storage && st.storage.usedBytes) || 0;
-        var maxB = (st && st.storage && st.storage.maxSpoolBytes) || (200 * 1024 * 1024);
 
         ui.cells('SET_NAME', 0, {
             Text1stRow: 'Car Name',
@@ -1125,10 +1239,16 @@ LocalSendUIController.prototype.renderMain = function () {
             Text2ndRow: trustedCount > 0 ? trustedCount + (trustedCount === 1 ? ' device' : ' devices') : 'None'
         });
         ui.cells('SET_STORAGE', 0, {
-            Text1stRow: this.isConfirmArmed('clear_all') ? 'Confirm Clear Saved Files' : 'Saved Files Storage',
+            Text1stRow: this.isConfirmArmed('clear_all') ? 'Confirm Clear Received Files' : 'Received Files Storage',
             Text2ndRow: this.isConfirmArmed('clear_all')
-                ? 'Press again to remove all received and queued files'
-                : formatBytes(usedB) + ' of ' + formatBytes(maxB) + ' used  -  Press twice to clear'
+                ? 'Press again to remove all received files'
+                : (inCount > 0
+                    ? inCount + (inCount === 1 ? ' file' : ' files') + ' (' + formatBytes(inBytes) + ')  -  Press twice to clear'
+                    : 'No received files saved')
+        });
+        ui.cells('SET_DIAG', 0, {
+            Text1stRow: 'Session Diagnostics',
+            Text2ndRow: 'Inspect active app sessions or reset a stuck session'
         });
         ui.cells('SET_ABOUT', 0, {
             Text1stRow: 'About',
@@ -1197,14 +1317,13 @@ LocalSendUIController.prototype.renderFileDetails = function () {
     if (!item) return;
 
     var from = item.senderAlias ? 'From ' + item.senderAlias : 'Received over car Wi-Fi';
-    var storedAt = item.storedPath || ('/var/opt/mgu-localsend/inbox/' + (item.storedRel || item.fileName));
     ui.text('DET_NAME', item.fileName);
-    ui.text('DET_META', formatBytes(item.size) + '  -  ' + from + '\nStored in: ' + storedAt);
+    ui.text('DET_META', formatBytes(item.size) + '  -  ' + from + '\nSaved in Received Files');
 
     ui.visible('DET_STATUS', !!this.detailStatus);
     if (this.detailStatus) ui.text('DET_STATUS', this.detailStatus);
 
-    var drives = (this.state && this.state.usbDrives) || this.usbDrives || [];
+    var drives = this.usbDrives || [];
     ui.cells('BTN_DET_USB', 0, {
         Text1stRow: 'Copy to USB Drive',
         Text2ndRow: drives.length > 0
@@ -1215,34 +1334,11 @@ LocalSendUIController.prototype.renderFileDetails = function () {
         Text1stRow: 'Send to Device',
         Text2ndRow: 'Select this file and choose a nearby device'
     });
-    var armed = this.isConfirmArmed('delete_file_' + item.id);
+    var armed = this.isConfirmArmed('delete_file_' + item.fileName);
     ui.cells('BTN_DET_DELETE', 0, {
         Text1stRow: armed ? 'Confirm Delete File' : 'Delete File',
         Text2ndRow: armed ? 'Press again to permanently remove' : 'Press twice to remove from car'
     });
-};
-
-LocalSendUIController.prototype.renderAppPicker = function () {
-    var ui = this.ui;
-    var list = this.outboxItems || [];
-    var total = list.length;
-    var start = this.appPickPage * PAGE_SIZE;
-
-    ui.text('PAPP_HDR', total > 0
-        ? total + (total === 1 ? ' app file ready' : ' app files ready') + '  -  Select a file to send'
-        : 'No files queued by car apps yet.');
-    for (var i = 0; i < PAGE_SIZE; i++) {
-        var item = list[start + i];
-        ui.visible('PAPP_SLOT_' + i, !!item);
-        if (item) {
-            ui.cells('PAPP_SLOT_' + i, 0, {
-                Text1stRow: item.title || item.fileName,
-                Text2ndRow: formatBytes(item.size) + (item.sourceApp ? '  -  ' + item.sourceApp : '')
-            });
-        }
-    }
-    ui.visible('PAPP_PREV', this.appPickPage > 0);
-    ui.visible('PAPP_NEXT', start + PAGE_SIZE < total);
 };
 
 LocalSendUIController.prototype.renderUsbPicker = function () {
@@ -1259,7 +1355,7 @@ LocalSendUIController.prototype.renderUsbPicker = function () {
             if (drv) {
                 ui.cells('PUSB_SLOT_' + d, 0, {
                     Text1stRow: drv.name,
-                    Text2ndRow: drv.freeBytes ? formatBytes(drv.freeBytes) + ' free' : 'USB Drive'
+                    Text2ndRow: 'Browse files on USB drive'
                 });
             }
         }
@@ -1290,7 +1386,7 @@ LocalSendUIController.prototype.renderTrustedDevices = function () {
     var ui = this.ui;
     var list = (this.state && this.state.trusted) || [];
     ui.text('TR_HDR', list.length > 0
-        ? 'Devices trusted after you accepted a transfer. Press twice to remove.'
+        ? 'Devices trusted in MGU LocalSend after you accepted a transfer. Press twice to remove.'
         : 'No trusted devices yet. Accept a transfer once to trust a device.');
     for (var i = 0; i < TRUSTED_SLOTS; i++) {
         var dev = list[i];
@@ -1303,6 +1399,79 @@ LocalSendUIController.prototype.renderTrustedDevices = function () {
             });
         }
     }
+};
+
+LocalSendUIController.prototype.renderDiagnostics = function () {
+    var ui = this.ui;
+    var dbg = this.diagSnapshot;
+
+    ui.text('DIAG_HDR', 'Active Session Status');
+    if (!this.connected) {
+        ui.text('DIAG_SUMMARY', 'LocalSend Service is offline.');
+        ui.text('DIAG_CLIENTS', 'Connected apps: None');
+    } else if (!dbg) {
+        ui.text('DIAG_SUMMARY', 'Loading active session status...');
+        ui.text('DIAG_CLIENTS', '');
+    } else {
+        var lines = [];
+        if (dbg.sharingActive) {
+            var endpoint = dbg.localIp ? (dbg.localIp + ':' + dbg.port) : ('port ' + dbg.port);
+            lines.push('Wireless radio: Active (' + endpoint + ', ' + (dbg.peerCount || 0) + ' nearby)');
+        } else {
+            lines.push('Wireless radio: Idle (offline)');
+        }
+
+        if (dbg.receiveLease) {
+            var rl = dbg.receiveLease;
+            var ownerLabel = rl.appName ? (rl.appName + ' [' + rl.ownerApp + ']') : rl.ownerApp;
+            var stateLabel = rl.state === 'draining'
+                ? 'finishing in background'
+                : (rl.state === 'transferring' ? 'receiving' : ('waiting, ' + formatCountdown(rl.remainingSec) + ' left'));
+            lines.push('Receive session: ' + ownerLabel + ' (' + stateLabel + ')');
+        } else {
+            lines.push('Receive session: None');
+        }
+
+        if (dbg.activeTransfer) {
+            var at = dbg.activeTransfer;
+            var dirLabel = at.direction === 'in' ? 'Receiving' : 'Sending';
+            lines.push('Active transfer: ' + dirLabel + ' by ' + (at.ownerApp || 'app') +
+                ' (' + (at.filesDone || 0) + '/' + (at.filesTotal || 1) + ', ' + (at.percent || 0) + '%)');
+        } else {
+            lines.push('Active transfer: None');
+        }
+
+        lines.push('Discovery sessions: ' + (dbg.discoveryLeaseCount || 0));
+        ui.text('DIAG_SUMMARY', lines.join('\n'));
+
+        var clients = dbg.connectedClients || [];
+        if (!clients.length) {
+            ui.text('DIAG_CLIENTS', 'Connected apps: None');
+        } else {
+            var tags = clients.map(function (c) {
+                var roles = [];
+                if (c.ownsReceive) roles.push('receive');
+                if (c.discoveryLeases > 0) roles.push('discovery');
+                return c.appId + (roles.length ? ' (' + roles.join(', ') + ')' : '');
+            });
+            ui.text('DIAG_CLIENTS', 'Connected apps: ' + tags.join(', '));
+        }
+    }
+
+    ui.visible('DIAG_NOTICE', !!this.diagNotice);
+    if (this.diagNotice) ui.text('DIAG_NOTICE', this.diagNotice);
+
+    ui.cells('BTN_DIAG_REFRESH', 0, {
+        Text1stRow: 'Refresh Status',
+        Text2ndRow: 'Update current session and transfer owners'
+    });
+    var armed = this.isConfirmArmed('diag_reset');
+    ui.cells('BTN_DIAG_RESET', 0, {
+        Text1stRow: armed ? 'Confirm Reset Active Session' : 'Reset Active Session',
+        Text2ndRow: armed
+            ? 'Press again to close active sessions across all apps'
+            : 'Use if another app left a transfer session stuck'
+    });
 };
 
 LocalSendUIController.prototype.renderAbout = function () {

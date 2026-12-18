@@ -2,9 +2,8 @@
 /**
  * mgu_localsend_client.js - Zero-dependency Node 8.16.2 client for mgu-localsend.
  *
- * Embed this single file in any BMW MGU OAP app to optionally integrate two-way
- * LocalSend wireless file sharing without requiring mgu-localsend as a hard
- * dependency.
+ * Embed this single file in any BMW MGU OAP app to optionally integrate LocalSend
+ * wireless file sharing without requiring mgu-localsend as a hard dependency.
  *
  * Strict ES2017 / Node 8 compatible: no optional chaining, no ??, no object spread.
  */
@@ -21,9 +20,8 @@ function makeRid(seq) {
 }
 
 /**
- * Persistent auto-reconnecting client for interactive apps (such as the
- * standalone LocalSend app). Call close() when done so the on-demand daemon
- * can idle-exit cleanly.
+ * Persistent auto-reconnecting client for interactive send or receive sessions.
+ * Call close() when done so the on-demand daemon can idle-exit cleanly.
  */
 class LocalSendClient extends EventEmitter {
     constructor(opts) {
@@ -87,7 +85,6 @@ class LocalSendClient extends EventEmitter {
             self.connected = true;
             self.lastError = '';
             self.emit('connected');
-            // Fetch initial snapshot automatically.
             self.request('state').then(function (resp) {
                 if (resp && resp.state) {
                     self.state = resp.state;
@@ -96,7 +93,6 @@ class LocalSendClient extends EventEmitter {
             }).catch(function () {});
         };
 
-        // Custom in-memory streams in tests may already be connected.
         if (s._alreadyConnected) {
             setImmediate(onConnect);
         } else {
@@ -174,7 +170,9 @@ class LocalSendClient extends EventEmitter {
             if (msg.ok) {
                 entry.resolve(msg);
             } else {
-                entry.reject(new Error(msg.error || 'request failed'));
+                var err = new Error(msg.error || 'request failed');
+                err.status = msg.status || 0;
+                entry.reject(err);
             }
             return;
         }
@@ -185,6 +183,10 @@ class LocalSendClient extends EventEmitter {
         }
         if (msg.type === 'transfer_done') {
             this.emit('transfer_done', msg);
+            return;
+        }
+        if (msg.type === 'receive_revoked') {
+            this.emit('receive_revoked', msg);
         }
     }
 
@@ -231,52 +233,16 @@ class LocalSendClient extends EventEmitter {
         });
     }
 
-    // --- Convenience methods ---
+    // --- Discovery & Outbound Send ---
     ping() { return this.request('ping'); }
     getState() { return this.request('state'); }
-    startSharing(durationSec, mode) {
+    startDiscovery(durationSec) {
         var p = {};
         if (durationSec) p.durationSec = durationSec;
-        if (mode) p.mode = mode;
-        return this.request('start_sharing', p);
+        return this.request('start_discovery', p);
     }
-    stopSharing() { return this.request('stop_sharing'); }
+    stopDiscovery() { return this.request('stop_discovery'); }
     refreshPeers() { return this.request('refresh_peers'); }
-    respondIncoming(transferId, accept) {
-        return this.request('respond_incoming', { transferId: transferId, accept: !!accept });
-    }
-    cancelTransfer() { return this.request('cancel_transfer'); }
-
-    enqueueOutbox(filePath, meta) {
-        meta = meta || {};
-        return this.request('enqueue_outbox', {
-            path: filePath,
-            title: meta.title || '',
-            mimeType: meta.mimeType || ''
-        });
-    }
-    listOutbox(ext) { return this.request('list_outbox', ext ? { ext: ext } : {}); }
-    deleteOutbox(fileId) { return this.request('delete_outbox', { fileId: fileId }); }
-
-    listInbox(ext) { return this.request('list_inbox', ext ? { ext: ext } : {}); }
-    deleteInbox(fileId) { return this.request('delete_inbox', { fileId: fileId }); }
-    clearInbox() { return this.request('clear_inbox'); }
-    clearAll(bucket) { return this.request('clear_all', { bucket: bucket || 'all' }); }
-    claimInboxFile(fileId, destRelPath, removeAfter) {
-        return this.request('claim_inbox', {
-            fileId: fileId,
-            destRelPath: destRelPath,
-            removeAfter: !!removeAfter
-        });
-    }
-    exportInboxToUsb(fileId, drive) {
-        return this.request('export_inbox_usb', { fileId: fileId, drive: drive });
-    }
-
-    listUsb() { return this.request('list_usb'); }
-    browseUsb(drive, relPath) {
-        return this.request('browse_usb', { drive: drive, relPath: relPath || '' });
-    }
 
     sendFile(peerId, filePath, meta) {
         meta = meta || {};
@@ -287,6 +253,7 @@ class LocalSendClient extends EventEmitter {
             mimeType: meta.mimeType || ''
         });
     }
+
     sendMultipleFiles(peerId, files) {
         var list = Array.isArray(files) ? files.map(function (f) {
             if (typeof f === 'string') return { path: f, title: '', mimeType: '' };
@@ -301,19 +268,48 @@ class LocalSendClient extends EventEmitter {
             files: list
         });
     }
-    sendOutbox(peerId, fileId) {
-        return this.request('send_outbox', { peerId: peerId || '', fileId: fileId });
-    }
-    sendInbox(peerId, fileId) {
-        return this.request('send_inbox', { peerId: peerId || '', fileId: fileId });
-    }
-    sendUsb(peerId, drive, relPath) {
-        return this.request('send_usb', { peerId: peerId || '', drive: drive, relPath: relPath });
+
+    cancelTransfer() { return this.request('cancel_transfer'); }
+
+    // --- Exclusive Per-App Receive ---
+    startReceive(opts) {
+        opts = opts || {};
+        var p = {};
+        if (opts.durationSec) p.durationSec = opts.durationSec;
+        if (opts.destSubdir) p.destSubdir = opts.destSubdir;
+        if (opts.appName) p.appName = opts.appName;
+        if (Array.isArray(opts.acceptExtensions) && opts.acceptExtensions.length) {
+            p.acceptExtensions = opts.acceptExtensions;
+        }
+        if (opts.maxFileBytes) p.maxFileBytes = opts.maxFileBytes;
+        if (opts.maxFiles) p.maxFiles = opts.maxFiles;
+        if (typeof opts.allowAutoAccept === 'boolean') {
+            p.allowAutoAccept = opts.allowAutoAccept;
+        }
+        return this.request('start_receive', p);
     }
 
-    setSettings(patch) { return this.request('set_settings', patch || {}); }
+    stopReceive(opts) {
+        opts = opts || {};
+        return this.request('stop_receive', { ifIdle: !!opts.ifIdle });
+    }
+
+    respondIncoming(transferId, accept) {
+        return this.request('respond_incoming', {
+            transferId: transferId || '',
+            accept: !!accept
+        });
+    }
+
+    // --- Car Identity & Per-App Trust ---
+    setAlias(alias) { return this.request('set_alias', { alias: String(alias || '') }); }
     newRandomName() { return this.request('new_random_name'); }
+    setAutoAccept(enabled) { return this.request('set_auto_accept', { autoAcceptTrusted: !!enabled }); }
     forgetTrusted(fingerprint) { return this.request('forget_trusted', { fingerprint: fingerprint }); }
+
+    // --- Session Diagnostics (restricted by daemon SO_PEERCRED to standalone localsend app) ---
+    debugStatus() { return this.request('debug_status'); }
+    debugForceReset() { return this.request('debug_force_reset'); }
 }
 
 /**
@@ -379,29 +375,6 @@ function isAvailable(opts) {
         .catch(function () { return false; });
 }
 
-function enqueueOutbox(filePath, meta, opts) {
-    meta = meta || {};
-    return oneShot('enqueue_outbox', {
-        path: filePath,
-        title: meta.title || '',
-        mimeType: meta.mimeType || ''
-    }, opts);
-}
-
-function listInbox(ext, opts) {
-    return oneShot('list_inbox', ext ? { ext: ext } : {}, opts)
-        .then(function (resp) { return (resp && resp.items) || []; });
-}
-
-function claimInboxFile(fileId, destRelPath, opts) {
-    opts = opts || {};
-    return oneShot('claim_inbox', {
-        fileId: fileId,
-        destRelPath: destRelPath,
-        removeAfter: !!opts.removeAfter
-    }, opts);
-}
-
 function quickSend(filePath, meta, opts) {
     meta = meta || {};
     return oneShot('send_file', {
@@ -433,9 +406,6 @@ module.exports = {
     LocalSendClient: LocalSendClient,
     oneShot: oneShot,
     isAvailable: isAvailable,
-    enqueueOutbox: enqueueOutbox,
-    listInbox: listInbox,
-    claimInboxFile: claimInboxFile,
     quickSend: quickSend,
     quickSendMultiple: quickSendMultiple
 };

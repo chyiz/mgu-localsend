@@ -59,7 +59,7 @@ async function run() {
     var present = await clientLib.isAvailable({
         connectFn: function () {
             return new MockDuplex(function (req) {
-                if (req.op === 'ping') return { type: 'reply', rid: req.rid, ok: true, version: '0.1.0', state: { active: false } };
+                if (req.op === 'ping') return { type: 'reply', rid: req.rid, ok: true, version: '0.2.3', state: { active: false } };
                 if (req.op === 'state') return { type: 'reply', rid: req.rid, ok: true, state: { active: false } };
                 return { type: 'reply', rid: req.rid, ok: false, error: 'unexpected' };
             });
@@ -68,44 +68,78 @@ async function run() {
     assert.strictEqual(present, true);
     ok('isAvailable returns true when ping succeeds');
 
-    // 3. Offline enqueueOutbox closes transient socket immediately after reply.
+    // 3. One-shot quickSend & quickSendMultiple close transient socket immediately after reply.
     var lastStream = null;
-    var enq = await clientLib.enqueueOutbox('/var/opt/public/oap/oap_12301/data/run.jsonl', { title: 'Run 1' }, {
+    var qs = await clientLib.quickSend('/var/opt/public/oap/oap_12301/data/run.jsonl', { peerId: 'P1', title: 'Run 1' }, {
         connectFn: function () {
             lastStream = new MockDuplex(function (req) {
                 if (req.op === 'state') return { type: 'reply', rid: req.rid, ok: true, state: { active: false } };
-                if (req.op === 'enqueue_outbox') {
+                if (req.op === 'send_file') {
+                    assert.strictEqual(req.peerId, 'P1');
                     assert.strictEqual(req.title, 'Run 1');
-                    return { type: 'reply', rid: req.rid, ok: true, item: { id: 'abc', fileName: 'run.jsonl' } };
+                    return { type: 'reply', rid: req.rid, ok: true };
                 }
                 return { type: 'reply', rid: req.rid, ok: false };
             });
             return lastStream;
         }
     });
-    assert.strictEqual(enq.item.id, 'abc');
+    assert.strictEqual(qs.ok, true);
     assert.strictEqual(lastStream.destroyed, true);
-    ok('enqueueOutbox sends request and closes transient connection');
+    ok('quickSend dispatches send_file and closes transient connection');
 
-    // 4. Persistent LocalSendClient handles state pushes, RPCs, errors, and clean close.
+    // 4. Persistent LocalSendClient handles discovery/receive leases, status codes (409/403), receive_revoked, and close.
     var mockStream = null;
     var receivedStates = [];
     var transferEvents = [];
+    var revokedEvents = [];
+    var failNextReceive409 = false;
+
     var c = new clientLib.LocalSendClient({
         autoReconnect: false,
         connectFn: function () {
             mockStream = new MockDuplex(function (req) {
                 if (req.op === 'state') {
-                    return { type: 'reply', rid: req.rid, ok: true, state: { alias: 'Silver Mango', active: false, peers: [] } };
+                    return { type: 'reply', rid: req.rid, ok: true, state: { alias: 'Silver Mango', active: false, receiving: false, peers: [] } };
                 }
-                if (req.op === 'start_sharing') {
-                    return { type: 'reply', rid: req.rid, ok: true, state: { alias: 'Silver Mango', active: true, remainingSec: 300, peers: [] } };
+                if (req.op === 'start_discovery') {
+                    return { type: 'reply', rid: req.rid, ok: true, state: { alias: 'Silver Mango', active: true, discovering: true, receiving: false, peers: [] } };
+                }
+                if (req.op === 'stop_discovery') {
+                    return { type: 'reply', rid: req.rid, ok: true, state: { alias: 'Silver Mango', active: false, discovering: false, receiving: false, peers: [] } };
+                }
+                if (req.op === 'start_receive') {
+                    if (failNextReceive409) {
+                        failNextReceive409 = false;
+                        return { type: 'reply', rid: req.rid, ok: false, status: 409, error: 'Another transfer is currently in progress' };
+                    }
+                    assert.strictEqual(req.destSubdir, 'imports');
+                    assert.strictEqual(req.appName, 'Cluster Metrics');
+                    assert.deepStrictEqual(req.acceptExtensions, ['.json']);
+                    return {
+                        type: 'reply',
+                        rid: req.rid,
+                        ok: true,
+                        state: { alias: 'Silver Mango', active: true, receiving: true, receiveOwner: 'self', remainingSec: 300, peers: [] }
+                    };
+                }
+                if (req.op === 'stop_receive') {
+                    assert.strictEqual(req.ifIdle, true);
+                    return {
+                        type: 'reply',
+                        rid: req.rid,
+                        ok: true,
+                        state: { alias: 'Silver Mango', active: true, receiving: false, draining: true, receiveOwner: 'self', peers: [] }
+                    };
+                }
+                if (req.op === 'set_alias') {
+                    return { type: 'reply', rid: req.rid, ok: true, state: { alias: req.alias, active: true, peers: [] } };
                 }
                 if (req.op === 'new_random_name') {
-                    return { type: 'reply', rid: req.rid, ok: true, state: { alias: 'Calm Cedar', active: true, remainingSec: 299, peers: [] } };
+                    return { type: 'reply', rid: req.rid, ok: true, state: { alias: 'Calm Cedar', active: true, peers: [] } };
                 }
-                if (req.op === 'delete_inbox') {
-                    return { type: 'reply', rid: req.rid, ok: false, error: 'file not found' };
+                if (req.op === 'set_auto_accept') {
+                    return { type: 'reply', rid: req.rid, ok: true, state: { alias: 'Calm Cedar', autoAcceptTrusted: req.autoAcceptTrusted, peers: [] } };
                 }
                 if (req.op === 'send_multiple_files') {
                     assert.strictEqual(req.peerId, 'PEER1');
@@ -115,6 +149,9 @@ async function run() {
                     assert.strictEqual(req.files[1].path, '/tmp/b.mp4');
                     return { type: 'reply', rid: req.rid, ok: true };
                 }
+                if (req.op === 'debug_status') {
+                    return { type: 'reply', rid: req.rid, ok: false, status: 403, error: 'Diagnostics access is restricted to MGU LocalSend' };
+                }
                 return { type: 'reply', rid: req.rid, ok: true };
             });
             return mockStream;
@@ -122,18 +159,37 @@ async function run() {
     });
     c.on('state', function (st) { receivedStates.push(st); });
     c.on('transfer_done', function (ev) { transferEvents.push(ev); });
+    c.on('receive_revoked', function (ev) { revokedEvents.push(ev); });
 
     await new Promise(function (resolve) {
         c.once('connected', resolve);
         c.start();
     });
 
-    var startResp = await c.startSharing(300);
-    assert.strictEqual(startResp.state.active, true);
+    var discResp = await c.startDiscovery(180);
+    assert.strictEqual(discResp.state.discovering, true);
+    await c.stopDiscovery();
+
+    var rcvResp = await c.startReceive({
+        durationSec: 300,
+        destSubdir: 'imports',
+        appName: 'Cluster Metrics',
+        acceptExtensions: ['.json']
+    });
+    assert.strictEqual(rcvResp.state.receiving, true);
     assert.strictEqual(c.state.remainingSec, 300);
+
+    var drainResp = await c.stopReceive({ ifIdle: true });
+    assert.strictEqual(drainResp.state.draining, true);
+
+    var aliasResp = await c.setAlias('My M340i');
+    assert.strictEqual(aliasResp.state.alias, 'My M340i');
 
     var nameResp = await c.newRandomName();
     assert.strictEqual(nameResp.state.alias, 'Calm Cedar');
+
+    var autoResp = await c.setAutoAccept(true);
+    assert.strictEqual(autoResp.state.autoAcceptTrusted, true);
 
     var batchResp = await c.sendMultipleFiles('PEER1', [
         { path: '/tmp/a.mp4', title: 'Clip1.mp4', mimeType: 'video/mp4' },
@@ -141,27 +197,47 @@ async function run() {
     ]);
     assert.strictEqual(batchResp.ok, true);
 
-    mockStream.pushEvent({ type: 'transfer_done', ok: true, transfer: { direction: 'in', state: 'done' } });
+    mockStream.pushEvent({
+        type: 'transfer_done',
+        ok: true,
+        transfer: { direction: 'in', state: 'done' },
+        files: [{ fileName: 'dash.json', path: '/data/imports/dash.json', size: 42 }]
+    });
     assert.strictEqual(transferEvents.length, 1);
+    assert.strictEqual(transferEvents[0].files[0].fileName, 'dash.json');
 
-    var rejected = false;
+    mockStream.pushEvent({ type: 'receive_revoked', ok: true, reason: 'preempted' });
+    assert.strictEqual(revokedEvents.length, 1);
+    assert.strictEqual(revokedEvents[0].reason, 'preempted');
+
+    // Verify err.status === 409 and err.status === 403 propagation
+    failNextReceive409 = true;
+    var got409 = 0;
     try {
-        await c.deleteInbox('missing');
+        await c.startReceive({ destSubdir: 'imports' });
     } catch (err) {
-        rejected = /file not found/.test(err.message);
+        got409 = err.status;
     }
-    assert.strictEqual(rejected, true);
+    assert.strictEqual(got409, 409);
+
+    var got403 = 0;
+    try {
+        await c.debugStatus();
+    } catch (err) {
+        got403 = err.status;
+    }
+    assert.strictEqual(got403, 403);
 
     c.close();
     assert.strictEqual(mockStream.destroyed, true);
-    ok('LocalSendClient RPCs, state updates, push events, error handling, and close');
+    ok('LocalSendClient discovery/receive leases, 409/403 status codes, receive_revoked, and close');
 
     // 5. daemon/check.js accepts both idle and active ping replies cleanly.
     var checkMod = require('../daemon/check');
-    var idleRes = checkMod.validatePingReply({ ok: true, version: '0.2.0', state: { active: false } });
+    var idleRes = checkMod.validatePingReply({ ok: true, version: '0.2.3', state: { active: false } });
     assert.strictEqual(idleRes.ok, true);
     assert.ok(/idle/.test(idleRes.message));
-    var activeRes = checkMod.validatePingReply({ ok: true, version: '0.2.0', state: { active: true } });
+    var activeRes = checkMod.validatePingReply({ ok: true, version: '0.2.3', state: { active: true } });
     assert.strictEqual(activeRes.ok, true);
     assert.ok(/active/.test(activeRes.message));
     var badRes = checkMod.validatePingReply({ ok: false, error: 'boom' });
