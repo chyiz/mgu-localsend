@@ -1476,6 +1476,135 @@ func newTestRPCClientWithEvents(t *testing.T, d *Daemon, peer PeerIdentity, even
 	return c
 }
 
+func TestSharedRootsPosixDACAndACL(t *testing.T) {
+	// Use /tmp (mode 1777) rather than macOS's 0700 /var/folders/.../T so ancestor traversal
+	// accurately exercises non-owner UID/GID permission bits on macOS and Linux alike.
+	base, err := os.MkdirTemp("/tmp", "mgu-ls-shared-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	_ = os.Chmod(base, 0o755)
+	oapRoot := filepath.Join(base, "oap")
+	usbRoot := filepath.Join(base, "usb")
+	sharedRoot := filepath.Join(base, "hdshare")
+	daemonDir := filepath.Join(base, "daemon")
+
+	clipDir := filepath.Join(sharedRoot, "ent", "driverecorder", "clip1")
+	_ = os.MkdirAll(clipDir, 0o755)
+	_ = os.MkdirAll(filepath.Join(oapRoot, "oap_12301", "data"), 0o750)
+	_ = os.MkdirAll(daemonDir, 0o755)
+
+	readableClip := filepath.Join(clipDir, "video.ts")
+	privateClip := filepath.Join(clipDir, "private.ts")
+	daemonSecret := filepath.Join(daemonDir, "key.pem")
+	_ = os.WriteFile(readableClip, []byte("tsdata"), 0o644)
+	_ = os.WriteFile(privateClip, []byte("secret"), 0o600)
+	_ = os.WriteFile(daemonSecret, []byte("privkey"), 0o644)
+
+	resolver := &PeerResolver{
+		OAPRoot:       oapRoot,
+		MainAppUID:    12201,
+		USBRoot:       usbRoot,
+		DaemonDataDir: daemonDir,
+		SharedRoots:   []string{sharedRoot},
+	}
+	// Use a synthetic non-owner UID (distinct from the test runner UID) to exercise group/other DAC paths.
+	otherUID := os.Getuid() + 10000
+	otherGID := os.Getgid() + 10000
+	peer := PeerIdentity{UID: otherUID, GID: otherGID, Groups: []int{otherGID}, AppID: "dashcam_sender"}
+
+	if _, _, err := resolver.ValidateReadableFile(peer, readableClip, true); err != nil {
+		t.Fatalf("expected world-readable clip in SharedRoots allowed, got: %v", err)
+	}
+	if _, _, err := resolver.ValidateReadableFile(peer, privateClip, true); err == nil {
+		t.Fatalf("expected 0600 clip in SharedRoots to be rejected for non-owner peer")
+	}
+	if _, _, err := resolver.ValidateReadableFile(peer, daemonSecret, true); err == nil {
+		t.Fatalf("expected daemon data dir file to be rejected")
+	}
+
+	// Non-traversable parent directory must reject even a 0644 file inside it.
+	lockedDir := filepath.Join(sharedRoot, "ent", "locked")
+	_ = os.MkdirAll(lockedDir, 0o755)
+	lockedFile := filepath.Join(lockedDir, "clip.ts")
+	_ = os.WriteFile(lockedFile, []byte("ts"), 0o644)
+	_ = os.Chmod(lockedDir, 0o700)
+	defer os.Chmod(lockedDir, 0o755)
+	if _, _, err := resolver.ValidateReadableFile(peer, lockedFile, true); err == nil {
+		t.Fatalf("expected file inside 0700 parent dir to be rejected for non-owner peer")
+	}
+
+	// Verify POSIX.1e ACL evaluation order directly (owner, named user, group+mask, other).
+	entries := []posixACLEntry{
+		{Tag: aclTagUserObj, Perm: 0x6},
+		{Tag: aclTagUser, Perm: 0x4, ID: 12301},
+		{Tag: aclTagGroupObj, Perm: 0x0},
+		{Tag: aclTagGroup, Perm: 0x5, ID: 901},
+		{Tag: aclTagMask, Perm: 0x5},
+		{Tag: aclTagOther, Perm: 0x0},
+	}
+	if !evalPosixACL(entries, 1000, 1000, 12301, map[int]struct{}{12301: {}}, 0x4) {
+		t.Fatalf("expected ACL_USER 12301 read allowed")
+	}
+	if !evalPosixACL(entries, 1000, 1000, 12302, map[int]struct{}{12302: {}, 901: {}}, 0x4) {
+		t.Fatalf("expected ACL_GROUP 901 read allowed")
+	}
+	if evalPosixACL(entries, 1000, 1000, 12303, map[int]struct{}{12303: {}}, 0x4) {
+		t.Fatalf("expected ACL_OTHER 0 to deny read")
+	}
+}
+
+func TestDiagnosticLoggingIPCAndTail(t *testing.T) {
+	dataDir := t.TempDir()
+	InitDaemonLogger(dataDir, false)
+	defer func() { dlog.Configure("", false) }()
+
+	mn := newMemNet()
+	d, cleanup := startTestDaemon(t, dataDir, &spyFirewall{}, mn, 54610, 0, nil)
+	defer cleanup()
+
+	localsendPeer := PeerIdentity{UID: 12310, GID: 12310, AppID: "localsend"}
+	otherPeer := PeerIdentity{UID: 12311, GID: 12311, AppID: "dashcam_sender"}
+	lsClient := newTestRPCClientAs(t, d, localsendPeer)
+	defer lsClient.Close()
+	otherClient := newTestRPCClientAs(t, d, otherPeer)
+	defer otherClient.Close()
+
+	// Non-localsend app must receive 403 for set_debug_log and debug_get_log.
+	on := true
+	if resp := otherClient.call(t, IPCRequest{Op: "set_debug_log", DebugLog: &on}); resp.OK || resp.Status != 403 {
+		t.Fatalf("expected 403 for non-localsend set_debug_log, got %+v", resp)
+	}
+	if resp := otherClient.call(t, IPCRequest{Op: "debug_get_log"}); resp.OK || resp.Status != 403 {
+		t.Fatalf("expected 403 for non-localsend debug_get_log, got %+v", resp)
+	}
+
+	// Standalone localsend can toggle verbose logging and fetch diagnostic log tail.
+	rOn := lsClient.call(t, IPCRequest{Op: "set_debug_log", DebugLog: &on})
+	if !rOn.OK || rOn.State == nil || !rOn.State.DebugLog || rOn.Debug == nil || !rOn.Debug.DebugLog {
+		t.Fatalf("expected set_debug_log(true) to enable debugLog, got %+v", rOn)
+	}
+	if !dlog.Verbose() {
+		t.Fatalf("expected daemon logger verbose=true")
+	}
+	dlog.Debugf("test-verbose-marker-12345")
+
+	rLog := lsClient.call(t, IPCRequest{Op: "debug_get_log"})
+	if !rLog.OK || !strings.Contains(rLog.LogText, "test-verbose-marker-12345") {
+		t.Fatalf("expected debug_get_log to include verbose marker, got ok=%v len=%d", rLog.OK, len(rLog.LogText))
+	}
+
+	off := false
+	rOff := lsClient.call(t, IPCRequest{Op: "set_debug_log", DebugLog: &off})
+	if !rOff.OK || rOff.State == nil || rOff.State.DebugLog {
+		t.Fatalf("expected set_debug_log(false) to disable debugLog, got %+v", rOff)
+	}
+	if dlog.Verbose() {
+		t.Fatalf("expected daemon logger verbose=false")
+	}
+}
+
 func (c *testRPCClient) Close() { _ = c.conn.Close() }
 
 func (c *testRPCClient) call(t *testing.T, req IPCRequest) IPCResponse {

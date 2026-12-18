@@ -135,7 +135,16 @@ func (s *Storage) DeliverIncomingFile(tmpSrcPath, destDir, originalName, mimeTyp
 	}
 
 	if os.Geteuid() == 0 && owner.UID > 0 {
-		_ = os.Chown(partPath, owner.UID, owner.GID)
+		// Keep delivered files owned by root:owner.GID (0640) inside the app-owned 0750
+		// destination directory. BMW MGU sets a ~16 MB per-UID disk quota on /var/opt for
+		// each OAP app; keeping file block ownership on root avoids blowing the app's own
+		// quota (which would break its settings/logs with EDQUOT) while still letting the
+		// app read, copy, rename, and delete (unlink) the file and blocking all other apps.
+		gid := owner.GID
+		if gid <= 0 {
+			gid = owner.UID
+		}
+		_ = os.Chown(partPath, 0, gid)
 	}
 	if err := os.Rename(partPath, finalPath); err != nil {
 		_ = os.Remove(partPath)

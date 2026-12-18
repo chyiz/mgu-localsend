@@ -36,6 +36,7 @@ type AppSettings struct {
 type Settings struct {
 	Alias        string                 `json:"alias"`
 	MinFreeBytes int64                  `json:"minFreeBytes"`
+	DebugLog     bool                   `json:"debugLog"`
 	Apps         map[string]AppSettings `json:"apps"`
 }
 
@@ -71,6 +72,7 @@ func LoadSettingsStore(dataDir string) (*SettingsStore, error) {
 			if loaded.MinFreeBytes > 0 {
 				s.cur.MinFreeBytes = loaded.MinFreeBytes
 			}
+			s.cur.DebugLog = loaded.DebugLog
 			if loaded.Apps != nil {
 				for appID, appCfg := range loaded.Apps {
 					if appCfg.Trusted == nil {
@@ -109,6 +111,7 @@ func (s *SettingsStore) snapshotLocked() Settings {
 	cp := Settings{
 		Alias:        s.cur.Alias,
 		MinFreeBytes: s.cur.MinFreeBytes,
+		DebugLog:     s.cur.DebugLog,
 		Apps:         make(map[string]AppSettings, len(s.cur.Apps)),
 	}
 	for appID, appCfg := range s.cur.Apps {
@@ -168,6 +171,14 @@ func (s *SettingsStore) RegenerateAlias() (string, error) {
 		return s.cur.Alias, err
 	}
 	return s.cur.Alias, nil
+}
+
+// SetDebugLog persists the daemon's verbose diagnostic logging preference.
+func (s *SettingsStore) SetDebugLog(enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cur.DebugLog = enabled
+	return s.saveLocked()
 }
 
 // SetAppAutoAccept updates AutoAcceptTrusted strictly for the given AppID.

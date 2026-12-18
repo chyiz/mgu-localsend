@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"path/filepath"
 	"sort"
@@ -92,6 +91,7 @@ type DaemonState struct {
 	Busy              bool             `json:"busy"`         // true when another client is actively transmitting
 	RemainingSec      int              `json:"remainingSec"`
 	AutoAcceptTrusted bool             `json:"autoAcceptTrusted"`
+	DebugLog          bool             `json:"debugLog"`
 	LocalIP           string           `json:"localIp,omitempty"`
 	Port              int              `json:"port"`
 	Peers             []PeerInfo       `json:"peers"`
@@ -133,6 +133,7 @@ type DebugClientInfo struct {
 // DebugSnapshot is returned ONLY to the standalone localsend app (or root) via debug_status.
 type DebugSnapshot struct {
 	SharingActive      bool               `json:"sharingActive"`
+	DebugLog           bool               `json:"debugLog"`
 	LocalIP            string             `json:"localIp,omitempty"`
 	Port               int                `json:"port"`
 	PeerCount          int                `json:"peerCount"`
@@ -173,6 +174,7 @@ type IPCRequest struct {
 	Fingerprint      string        `json:"fingerprint,omitempty"`
 	Alias            *string       `json:"alias,omitempty"`
 	AutoAccept       *bool         `json:"autoAcceptTrusted,omitempty"`
+	DebugLog         *bool         `json:"debugLog,omitempty"`
 }
 
 // IPCResponse is one newline-delimited JSON reply or push event sent back to a client.
@@ -188,6 +190,7 @@ type IPCResponse struct {
 	Transfer *ActiveTransfer `json:"transfer,omitempty"`
 	Files    []DeliveredFile `json:"files,omitempty"`
 	Debug    *DebugSnapshot  `json:"debug,omitempty"`
+	LogText  string          `json:"logText,omitempty"`
 }
 
 // NewDaemon wires together identity, settings, storage, firewall, discovery, and protocol.
@@ -458,6 +461,7 @@ func (d *Daemon) SnapshotForClient(c *ipcClient) DaemonState {
 		Busy:              busy,
 		RemainingSec:      rem,
 		AutoAcceptTrusted: autoAcc,
+		DebugLog:          cfg.DebugLog,
 		LocalIP:           localIP,
 		Port:              actualPort,
 		Peers:             peers,
@@ -602,8 +606,10 @@ func (d *Daemon) ServeConn(conn net.Conn, peer PeerIdentity) {
 		d.idleTimer = nil
 	}
 	d.mu.Unlock()
+	dlog.Infof("ipc connect client=%s app=%s uid=%d pid=%d", client.id, peer.AppID, peer.UID, peer.PID)
 
 	defer func() {
+		dlog.Infof("ipc disconnect client=%s app=%s", client.id, peer.AppID)
 		client.close()
 		d.onClientDisconnect(client)
 		d.resetIdleTimer()
@@ -627,9 +633,15 @@ func (d *Daemon) ServeConn(conn net.Conn, peer PeerIdentity) {
 			client.writeJSON(IPCResponse{Type: "reply", OK: false, Status: 400, Error: "invalid json request"})
 			continue
 		}
+		t0 := time.Now()
 		resp := d.dispatch(client, req)
 		resp.RID = req.RID
 		resp.Type = "reply"
+		if !resp.OK {
+			dlog.Warnf("ipc op=%s app=%s status=%d err=%q dur=%s", req.Op, client.peer.AppID, resp.Status, resp.Error, time.Since(t0).Round(time.Millisecond))
+		} else if req.Op != "ping" && req.Op != "state" {
+			dlog.Debugf("ipc op=%s app=%s ok=true dur=%s", req.Op, client.peer.AppID, time.Since(t0).Round(time.Millisecond))
+		}
 		client.writeJSON(resp)
 	}
 }
@@ -779,10 +791,34 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		if !isDebugAuthorized(c.peer) {
 			return IPCResponse{OK: false, Status: 403, Error: "Diagnostics access is restricted to MGU LocalSend"}
 		}
+		dlog.Warnf("debug_force_reset invoked by app=%s uid=%d", c.peer.AppID, c.peer.UID)
 		d.forceResetAllSessions(c.id)
 		dbg := d.buildDebugSnapshot()
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Debug: &dbg, State: &st}
+
+	case "set_debug_log":
+		if !isDebugAuthorized(c.peer) {
+			return IPCResponse{OK: false, Status: 403, Error: "Diagnostics access is restricted to MGU LocalSend"}
+		}
+		if req.DebugLog == nil {
+			return IPCResponse{OK: false, Status: 400, Error: "missing debugLog"}
+		}
+		if err := d.settings.SetDebugLog(*req.DebugLog); err != nil {
+			return IPCResponse{OK: false, Error: err.Error()}
+		}
+		dlog.SetVerbose(*req.DebugLog)
+		dlog.Infof("diagnostic logging set to %v by app=%s", *req.DebugLog, c.peer.AppID)
+		d.BroadcastState()
+		dbg := d.buildDebugSnapshot()
+		st := d.SnapshotForClient(c)
+		return IPCResponse{OK: true, Debug: &dbg, State: &st}
+
+	case "debug_get_log":
+		if !isDebugAuthorized(c.peer) {
+			return IPCResponse{OK: false, Status: 403, Error: "Diagnostics access is restricted to MGU LocalSend"}
+		}
+		return IPCResponse{OK: true, LogText: dlog.ReadTail(daemonLogDefaultTailB)}
 
 	default:
 		return IPCResponse{OK: false, Status: 400, Error: "unknown operation: " + req.Op}
@@ -865,6 +901,7 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 	deviceModel := d.desiredDeviceModelLocked()
 	d.mu.Unlock()
 
+	dlog.Infof("receive lease started app=%s dest=%s dur=%s preempted=%v", c.peer.AppID, cleanSub, dur, revokedClientID != "")
 	if revokedClientID != "" {
 		d.proto.AbortPendingForOwner(revokedClientID)
 		d.sendEventToClient(revokedClientID, IPCResponse{
@@ -1196,6 +1233,7 @@ func (d *Daemon) buildDebugSnapshot() DebugSnapshot {
 
 	return DebugSnapshot{
 		SharingActive:     active,
+		DebugLog:          d.settings.Snapshot().DebugLog,
 		LocalIP:           localIP,
 		Port:              port,
 		PeerCount:         peerCount,
@@ -1250,7 +1288,7 @@ func (d *Daemon) ensureNetworkUpLocked() error {
 		return fmt.Errorf("Connect your phone to CarPlay or car Wi-Fi first")
 	}
 	if err := d.firewall.Enable(); err != nil {
-		log.Printf("firewall enable warning: %v", err)
+		dlog.Warnf("firewall enable warning: %v", err)
 	}
 	var actualPort int
 	if d.listenTCPFn != nil {
@@ -1282,6 +1320,7 @@ func (d *Daemon) ensureNetworkUpLocked() error {
 		return fmt.Errorf("could not start discovery: %w", err)
 	}
 	d.sharingActive = true
+	dlog.Infof("sharing network up on %s:%d (iface=%s)", d.localIP, d.actualPort, d.iface)
 	go d.firewallWatchLoop()
 	return nil
 }
@@ -1300,7 +1339,7 @@ func (d *Daemon) firewallWatchLoop() {
 			return
 		}
 		if err := d.firewall.Ensure(); err != nil {
-			log.Printf("firewall ensure warning: %v", err)
+			dlog.Warnf("firewall ensure warning: %v", err)
 		}
 	}
 }
@@ -1317,8 +1356,9 @@ func (d *Daemon) stopSessionLockedOuter() {
 		d.discovery.Stop()
 		d.proto.StopServer()
 		if err := d.firewall.Disable(); err != nil {
-			log.Printf("firewall disable warning: %v", err)
+			dlog.Warnf("firewall disable warning: %v", err)
 		}
+		dlog.Infof("sharing network stopped")
 		d.BroadcastState()
 	}
 	d.resetIdleTimer()
@@ -1346,7 +1386,7 @@ func (d *Daemon) resetIdleTimer() {
 		cb := d.onIdleExit
 		d.mu.Unlock()
 		if idle && cb != nil {
-			log.Printf("idle for %s with zero active sessions; exiting cleanly", d.idleExitDur)
+			dlog.Infof("idle for %s with zero active sessions; exiting cleanly", d.idleExitDur)
 			cb()
 		}
 	})

@@ -209,6 +209,7 @@ func (p *ProtocolEngine) onInboundStalled(transferID string) {
 	p.activeTr = nil
 	p.mu.Unlock()
 
+	dlog.Warnf("inbound transfer stalled id=%s app=%s peer=%q files=%d/%d", transferID, stalledTr.ownerApp, stalledTr.PeerAlias, stalledTr.FilesDone, stalledTr.FilesTotal)
 	p.storage.CleanIncomingTmp()
 	p.notifyTransferActive(false)
 	if p.hooks.OnTransferDone != nil {
@@ -701,6 +702,7 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 		policy = p.hooks.ResolveReceivePolicy()
 	}
 	if policy == nil || policy.OwnerClientID == "" || policy.DestDir == "" {
+		dlog.Warnf("inbound rejected id=%s from=%q: no active receive lease", pt.ID, pt.SenderAlias)
 		reg.Decide(pt.ID, false)
 		return
 	}
@@ -710,6 +712,7 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 		maxFiles = maxSendBatchFiles
 	}
 	if len(pt.Files) == 0 || len(pt.Files) > maxFiles {
+		dlog.Warnf("inbound rejected id=%s app=%s from=%q: file count %d exceeds max %d", pt.ID, policy.OwnerPeer.AppID, pt.SenderAlias, len(pt.Files), maxFiles)
 		reg.Decide(pt.ID, false)
 		return
 	}
@@ -723,6 +726,7 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 	files := make([]LSFileMeta, 0, len(pt.Files))
 	for _, f := range pt.Files {
 		if f.Size < 0 || f.Size > maxFileBytes || !fileExtensionAllowed(f.Name, policy.AcceptExtensions) {
+			dlog.Warnf("inbound rejected id=%s app=%s from=%q: file size=%d or extension disallowed (max=%d)", pt.ID, policy.OwnerPeer.AppID, pt.SenderAlias, f.Size, maxFileBytes)
 			reg.Decide(pt.ID, false)
 			return
 		}
@@ -737,6 +741,7 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 
 	// Enforce head-unit disk free-space safety headroom before prompting or auto-accepting.
 	if err := p.storage.CheckSpace(policy.DestDir, totalBytes); err != nil {
+		dlog.Warnf("inbound rejected id=%s app=%s from=%q: %v (needed=%d)", pt.ID, policy.OwnerPeer.AppID, pt.SenderAlias, err, totalBytes)
 		reg.Decide(pt.ID, false)
 		return
 	}
@@ -783,6 +788,7 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 		p.resetInboundStallTimerLocked(pt.ID)
 		p.mu.Unlock()
 		p.notifyTransferActive(true)
+		dlog.Infof("inbound auto-accepted id=%s app=%s from=%q files=%d bytes=%d", pt.ID, appID, pt.SenderAlias, len(files), totalBytes)
 		reg.Decide(pt.ID, true)
 		p.notifyState()
 		return
@@ -813,6 +819,7 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 	p.pending = pend
 	p.pendingVerFP = verifiedFP
 	p.mu.Unlock()
+	dlog.Infof("inbound pending id=%s app=%s from=%q ip=%s files=%d bytes=%d", pt.ID, appID, pt.SenderAlias, pt.SenderIP, len(files), totalBytes)
 	p.notifyState()
 }
 
@@ -886,6 +893,11 @@ func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 	var deliverErr error
 	if savedPath != "" && savedPath != "<clipboard>" {
 		delivered, deliverErr = p.storage.DeliverIncomingFile(savedPath, destDir, fileName, fileType, senderAlias, senderFP, ownerPeer)
+		if deliverErr != nil {
+			dlog.Errorf("inbound delivery failed id=%s app=%s bytesErr=%v", transferID, ownerPeer.AppID, deliverErr)
+		} else {
+			dlog.Debugf("inbound delivered id=%s app=%s size=%d", transferID, ownerPeer.AppID, delivered.Size)
+		}
 	}
 
 	var doneTr *ActiveTransfer
@@ -935,6 +947,7 @@ func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 	p.mu.Unlock()
 
 	if doneTr != nil {
+		dlog.Infof("inbound finished id=%s app=%s state=%s files=%d/%d bytes=%d err=%q", doneTr.TransferID, doneTr.ownerApp, doneTr.State, doneTr.FilesDone, doneTr.FilesTotal, doneTr.BytesDone, doneTr.Error)
 		p.notifyTransferActive(false)
 		if p.hooks.OnTransferDone != nil {
 			p.hooks.OnTransferDone(*doneTr, deliveredBatch)
@@ -1052,6 +1065,8 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 	p.notifyTransferActive(true)
 	p.notifyState()
 	signalArmed(0, nil)
+	startTime := time.Now()
+	dlog.Infof("outbound start id=%s app=%s peer=%q (%s:%d %s) files=%d bytes=%d", trID, ownerApp, peer.Alias, peer.IP, peer.Port, peer.Protocol, len(specs), totalBytes)
 
 	var cleanupOnce sync.Once
 	clearActive := func() {
@@ -1140,9 +1155,12 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 		if errors.Is(err, context.Canceled) || sendCtx.Err() != nil {
 			finalTr.State = "cancelled"
 			finalTr.Error = "Transfer cancelled"
+			dlog.Infof("outbound cancelled id=%s app=%s peer=%q dur=%s", trID, ownerApp, peer.Alias, time.Since(startTime).Round(time.Millisecond))
 		} else {
 			finalTr.State = "error"
 			finalTr.Error = friendlySendError(err)
+			dlog.Errorf("outbound failed id=%s app=%s peer=%q files=%d bytes=%d dur=%s rawErr=%v friendly=%q",
+				trID, ownerApp, peer.Alias, len(specs), totalBytes, time.Since(startTime).Round(time.Millisecond), err, finalTr.Error)
 		}
 		clearActive()
 		if p.hooks.OnTransferDone != nil {
@@ -1155,6 +1173,7 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 	finalTr.BytesDone = totalBytes
 	finalTr.Percent = 100
 	finalTr.State = "done"
+	dlog.Infof("outbound done id=%s app=%s peer=%q files=%d bytes=%d dur=%s", trID, ownerApp, peer.Alias, len(specs), totalBytes, time.Since(startTime).Round(time.Millisecond))
 	clearActive()
 	if p.hooks.OnTransferDone != nil {
 		p.hooks.OnTransferDone(finalTr, nil)

@@ -11,19 +11,52 @@ import (
 	"syscall"
 )
 
+const (
+	aclTagUserObj  uint16 = 0x01
+	aclTagUser     uint16 = 0x02
+	aclTagGroupObj uint16 = 0x04
+	aclTagGroup    uint16 = 0x08
+	aclTagMask     uint16 = 0x10
+	aclTagOther    uint16 = 0x20
+)
+
+type posixACLEntry struct {
+	Tag  uint16
+	Perm uint16
+	ID   uint32
+}
+
+var defaultSharedRoots = []string{
+	"/var/opt/hdshare",
+	"/mnt/share",
+}
+
+var deniedSharedPrefixes = []string{
+	"/proc",
+	"/sys",
+	"/dev",
+	"/etc",
+	"/root",
+	"/boot",
+	"/run",
+}
+
 // PeerIdentity describes the local OAP app (or root process) connected over the Unix socket.
 type PeerIdentity struct {
-	UID   int
-	GID   int
-	PID   int
-	AppID string
+	UID    int
+	GID    int
+	Groups []int
+	PID    int
+	AppID  string
 }
 
 // PeerResolver resolves Unix socket peer credentials and enforces file access sandboxing.
 type PeerResolver struct {
-	OAPRoot    string // default /var/opt/public/oap
-	MainAppUID int    // default 12201
-	USBRoot    string // default /media
+	OAPRoot       string   // default /var/opt/public/oap
+	MainAppUID    int      // default 12201
+	USBRoot       string   // default /media
+	DaemonDataDir string   // default /var/opt/mgu-localsend (always denied to non-root peers)
+	SharedRoots   []string // default ["/var/opt/hdshare", "/mnt/share"] (requires POSIX DAC/ACL read check)
 }
 
 // Identify reads kernel peer credentials from a UnixConn and maps UID -> OAP AppID.
@@ -32,7 +65,12 @@ func (r *PeerResolver) Identify(conn *net.UnixConn) PeerIdentity {
 	if err != nil {
 		return PeerIdentity{UID: -1, GID: -1, PID: -1, AppID: "unknown"}
 	}
-	p := PeerIdentity{UID: uid, GID: gid, PID: pid}
+	p := PeerIdentity{
+		UID:    uid,
+		GID:    gid,
+		Groups: readPeerGroups(pid, gid),
+		PID:    pid,
+	}
 	if uid == 0 {
 		p.AppID = "root"
 		return p
@@ -112,6 +150,9 @@ func (r *PeerResolver) AppDataDir(uid int) string {
 //     - Inside `/var/opt/public/oap/oap_<peer.UID>/data/`.
 //     - Under `/tmp` or `/dev/shm` ONLY when owned by `peer.UID`.
 //     - Under USB root (`/media/<label>/...`) when `allowUSB` is true.
+//     - Under SharedRoots (default `/var/opt/hdshare`, `/mnt/share`) ONLY when the calling peer's
+//       kernel UID/GID/supplementary groups hold POSIX DAC/ACL traverse (+x) on every ancestor
+//       directory and read (+r) on the file (zero-copy sharing without privilege escalation).
 func (r *PeerResolver) ValidateReadableFile(peer PeerIdentity, requestedPath string, allowUSB bool) (string, os.FileInfo, error) {
 	if strings.TrimSpace(requestedPath) == "" {
 		return "", nil, fmt.Errorf("empty file path")
@@ -156,17 +197,231 @@ func (r *PeerResolver) ValidateReadableFile(peer PeerIdentity, requestedPath str
 	}
 
 	// Check 3: USB drive under USBRoot (read-only)
+	usbRoot := r.USBRoot
+	if usbRoot == "" {
+		usbRoot = "/media"
+	}
 	if allowUSB {
-		usbRoot := r.USBRoot
-		if usbRoot == "" {
-			usbRoot = "/media"
-		}
 		if realUSB, err := filepath.EvalSymlinks(usbRoot); err == nil && pathWithinDir(realPath, realUSB) {
 			return realPath, info, nil
 		}
 	}
 
+	// Check 4: shared head-unit media roots (e.g. /var/opt/hdshare, /mnt/share) guarded by
+	// strict POSIX DAC + Linux POSIX ACL read & traverse verification for the caller's creds.
+	if !r.isDeniedSharedTarget(realPath, usbRoot, allowUSB) && r.inSharedRoots(realPath) {
+		ok, why := peerCanReadPath(peer, realPath)
+		if ok {
+			return realPath, info, nil
+		}
+		dlog.Warnf("ValidateReadableFile denied shared read for app=%s uid=%d path=%q: %s", peer.AppID, peer.UID, realPath, why)
+		return "", nil, fmt.Errorf("permission denied: file not readable by app")
+	}
+
+	dlog.Warnf("ValidateReadableFile denied outside sandbox for app=%s uid=%d path=%q", peer.AppID, peer.UID, realPath)
 	return "", nil, fmt.Errorf("permission denied: file outside app sandbox")
+}
+
+func (r *PeerResolver) isDeniedSharedTarget(realPath, usbRoot string, allowUSB bool) bool {
+	oapRoot := r.OAPRoot
+	if oapRoot == "" {
+		oapRoot = "/var/opt/public/oap"
+	}
+	if withinResolved(realPath, oapRoot) {
+		return true
+	}
+	daemonDir := r.DaemonDataDir
+	if daemonDir == "" {
+		daemonDir = "/var/opt/mgu-localsend"
+	}
+	if withinResolved(realPath, daemonDir) {
+		return true
+	}
+	if !allowUSB && withinResolved(realPath, usbRoot) {
+		return true
+	}
+	for _, p := range deniedSharedPrefixes {
+		if withinResolved(realPath, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *PeerResolver) inSharedRoots(realPath string) bool {
+	roots := r.SharedRoots
+	if roots == nil {
+		roots = defaultSharedRoots
+	}
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		if withinResolved(realPath, root) {
+			return true
+		}
+	}
+	return false
+}
+
+func withinResolved(realPath, dir string) bool {
+	if realDir, err := filepath.EvalSymlinks(dir); err == nil {
+		if pathWithinDir(realPath, realDir) {
+			return true
+		}
+	}
+	return pathWithinDir(realPath, dir)
+}
+
+func peerGroupSet(peer PeerIdentity) map[int]struct{} {
+	set := make(map[int]struct{}, len(peer.Groups)+1)
+	if peer.GID >= 0 {
+		set[peer.GID] = struct{}{}
+	}
+	for _, g := range peer.Groups {
+		if g >= 0 {
+			set[g] = struct{}{}
+		}
+	}
+	return set
+}
+
+// peerCanReadPath checks whether peer's (UID, GID, Groups) has POSIX DAC/ACL execute (+x)
+// permission on every ancestor directory from "/" down to filepath.Dir(realPath) AND read (+r)
+// permission on realPath itself.
+func peerCanReadPath(peer PeerIdentity, realPath string) (bool, string) {
+	if peer.UID < 0 {
+		return false, "unknown peer uid"
+	}
+	groups := peerGroupSet(peer)
+	clean := filepath.Clean(realPath)
+
+	// Collect ancestor directories from root down to parent of clean.
+	var dirs []string
+	cur := filepath.Dir(clean)
+	for {
+		dirs = append(dirs, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if ok, why := checkPathPerm(dirs[i], peer.UID, groups, 0x1); !ok {
+			return false, fmt.Sprintf("dir %q not traversable (%s)", dirs[i], why)
+		}
+	}
+	if ok, why := checkPathPerm(clean, peer.UID, groups, 0x4); !ok {
+		return false, fmt.Sprintf("file %q not readable (%s)", clean, why)
+	}
+	return true, ""
+}
+
+func checkPathPerm(p string, uid int, groups map[int]struct{}, wantBit uint16) (bool, string) {
+	info, err := os.Stat(p)
+	if err != nil {
+		return false, err.Error()
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false, "missing stat_t"
+	}
+	fileUID := int(st.Uid)
+	fileGID := int(st.Gid)
+	mode := uint16(st.Mode & 0o777)
+
+	if entries, hasACL := readPosixACL(p); hasACL {
+		if evalPosixACL(entries, fileUID, fileGID, uid, groups, wantBit) {
+			return true, ""
+		}
+		return false, fmt.Sprintf("acl denied uid=%d owner=%d:%d mode=%04o", uid, fileUID, fileGID, mode)
+	}
+
+	if uid == fileUID {
+		if ((mode >> 6) & wantBit) != 0 {
+			return true, ""
+		}
+		return false, fmt.Sprintf("owner bits denied uid=%d mode=%04o", uid, mode)
+	}
+	if _, inGroup := groups[fileGID]; inGroup {
+		if ((mode >> 3) & wantBit) != 0 {
+			return true, ""
+		}
+		return false, fmt.Sprintf("group bits denied uid=%d gid=%d mode=%04o", uid, fileGID, mode)
+	}
+	if (mode & wantBit) != 0 {
+		return true, ""
+	}
+	return false, fmt.Sprintf("other bits denied uid=%d owner=%d:%d mode=%04o", uid, fileUID, fileGID, mode)
+}
+
+// evalPosixACL implements the exact Linux kernel posix_acl_permission() evaluation order.
+func evalPosixACL(entries []posixACLEntry, fileUID, fileGID, peerUID int, groups map[int]struct{}, wantBit uint16) bool {
+	mask := uint16(0x7)
+	hasMask := false
+	for _, e := range entries {
+		if e.Tag == aclTagMask {
+			mask = e.Perm
+			hasMask = true
+			break
+		}
+	}
+	if !hasMask {
+		mask = 0x7
+	}
+
+	// 1. File owner (ACL_USER_OBJ) — never masked.
+	if peerUID == fileUID {
+		for _, e := range entries {
+			if e.Tag == aclTagUserObj {
+				return (e.Perm & wantBit) != 0
+			}
+		}
+		return false
+	}
+
+	// 2. Named user (ACL_USER) — masked by ACL_MASK.
+	for _, e := range entries {
+		if e.Tag == aclTagUser && int(e.ID) == peerUID {
+			return ((e.Perm & mask) & wantBit) != 0
+		}
+	}
+
+	// 3. Owning group (ACL_GROUP_OBJ) + named groups (ACL_GROUP) — masked by ACL_MASK.
+	// If any group entry matches, allow if at least one grants wantBit; otherwise deny (no fallthrough to OTHER).
+	matchedGroup := false
+	if _, ok := groups[fileGID]; ok {
+		for _, e := range entries {
+			if e.Tag == aclTagGroupObj {
+				matchedGroup = true
+				if ((e.Perm & mask) & wantBit) != 0 {
+					return true
+				}
+			}
+		}
+	}
+	for _, e := range entries {
+		if e.Tag == aclTagGroup {
+			if _, ok := groups[int(e.ID)]; ok {
+				matchedGroup = true
+				if ((e.Perm & mask) & wantBit) != 0 {
+					return true
+				}
+			}
+		}
+	}
+	if matchedGroup {
+		return false
+	}
+
+	// 4. Other (ACL_OTHER).
+	for _, e := range entries {
+		if e.Tag == aclTagOther {
+			return (e.Perm & wantBit) != 0
+		}
+	}
+	return false
 }
 
 // ValidateReceiveDir validates a relative destination subdirectory inside the caller's own OAP data dir.

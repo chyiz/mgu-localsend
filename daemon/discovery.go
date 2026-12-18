@@ -194,6 +194,7 @@ func (d *Discovery) Start(localIP net.IP) error {
 	})
 	if err := mc.StartListening(ctx); err != nil {
 		// Multicast may be unavailable in restricted sandboxes; continue with HTTP/ARP discovery.
+		dlog.Debugf("discovery multicast unavailable on iface=%s: %v (continuing with HTTP/ARP)", d.iface, err)
 		d.multicast = nil
 	} else {
 		d.multicast = mc
@@ -257,6 +258,7 @@ func (d *Discovery) TriggerRefresh() {
 	// Unicast fallback: probe live ARP neighbors on wlan_bridge (e.g. CarPlay iPhone 172.16.222.105).
 	if httpDisc != nil {
 		neighbors := readARPNeighbors(d.arpFile, iface)
+		dlog.Debugf("discovery refresh iface=%s arpNeighbors=%d", iface, len(neighbors))
 		localStr := ""
 		if localIP != nil {
 			localStr = localIP.String()

@@ -171,6 +171,12 @@ async function run() {
                 if (req.op === 'debug_status') {
                     return { type: 'reply', rid: req.rid, ok: false, status: 403, error: 'Diagnostics access is restricted to MGU LocalSend' };
                 }
+                if (req.op === 'set_debug_log') {
+                    return { type: 'reply', rid: req.rid, ok: true, state: { debugLog: !!req.debugLog } };
+                }
+                if (req.op === 'debug_get_log') {
+                    return { type: 'reply', rid: req.rid, ok: true, logText: 'daemon log tail\n' };
+                }
                 return { type: 'reply', rid: req.rid, ok: true };
             });
             return mockStream;
@@ -246,6 +252,11 @@ async function run() {
         got403 = err.status;
     }
     assert.strictEqual(got403, 403);
+
+    var dbgLogSet = await c.setDebugLog(true);
+    assert.strictEqual(dbgLogSet.state.debugLog, true);
+    var dbgLogGet = await c.getDebugLog();
+    assert.strictEqual(dbgLogGet.logText, 'daemon log tail\n');
 
     c.close();
     assert.strictEqual(mockStream.destroyed, true);

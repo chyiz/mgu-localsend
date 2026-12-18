@@ -38,6 +38,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("load settings: %v", err)
 	}
+	InitDaemonLogger(*dataDir, settings.Snapshot().DebugLog)
 	identity, err := LoadOrCreateIdentity(filepath.Join(*dataDir, "identity"))
 	if err != nil {
 		log.Fatalf("load identity: %v", err)
@@ -55,9 +56,10 @@ func main() {
 	}
 
 	resolver := &PeerResolver{
-		OAPRoot:    *oapRoot,
-		MainAppUID: 12201,
-		USBRoot:    *usbRoot,
+		OAPRoot:       *oapRoot,
+		MainAppUID:    12201,
+		USBRoot:       *usbRoot,
+		DaemonDataDir: *dataDir,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -86,12 +88,13 @@ func main() {
 		cancel()
 	}()
 
-	log.Printf("started v%s (alias=%q, socket-activated=%v, idle-exit=%s)", DaemonVersion, settings.Snapshot().Alias, activated, *idleExit)
+	dlog.Infof("started v%s (alias=%q, socket-activated=%v, idle-exit=%s, debugLog=%v)",
+		DaemonVersion, settings.Snapshot().Alias, activated, *idleExit, settings.Snapshot().DebugLog)
 	if err := d.ServeUnix(ctx, ln); err != nil {
-		log.Printf("serve error: %v", err)
+		dlog.Errorf("serve error: %v", err)
 	}
 	d.Shutdown()
-	log.Printf("stopped cleanly")
+	dlog.Infof("stopped cleanly")
 }
 
 // openUnixListener adopts systemd's passed listening FD (LISTEN_FDS=1, fd 3) when socket-activated,

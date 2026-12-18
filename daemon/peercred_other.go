@@ -11,3 +11,14 @@ func getPeerCred(_ *net.UnixConn) (uid, gid, pid int, err error) {
 	// On macOS/desktop tests, local clients run as the current user.
 	return os.Getuid(), os.Getgid(), os.Getpid(), nil
 }
+
+func readPeerGroups(_ int, primaryGID int) []int {
+	if primaryGID >= 0 {
+		return []int{primaryGID}
+	}
+	return nil
+}
+
+func readPosixACL(_ string) ([]posixACLEntry, bool) {
+	return nil, false
+}
