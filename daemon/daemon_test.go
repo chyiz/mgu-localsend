@@ -1091,6 +1091,92 @@ func TestOutboundEventRoutingDeclineStateOrderAndOwnerCancel(t *testing.T) {
 	connB.call(t, IPCRequest{Op: "stop_receive"})
 }
 
+func TestInboundStallWatchdogSelfHealsAndReleasesDrainingLease(t *testing.T) {
+	dirB := t.TempDir()
+	fwB := &spyFirewall{}
+	mn := newMemNet()
+
+	daemonB, cleanupB := startTestDaemon(t, dirB, fwB, mn, 54042, 5*time.Second, nil)
+	defer cleanupB()
+	daemonB.proto.SetInboundStallTimeout(150 * time.Millisecond)
+
+	senderID, err := LoadOrCreateIdentity(t.TempDir())
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity sender: %v", err)
+	}
+	senderHTTP := newMemMTLSClient(t, senderID, mn)
+
+	evsApp := make(chan IPCResponse, 32)
+	connApp := newTestRPCClientWithEvents(t, daemonB, PeerIdentity{UID: 12302, GID: 12302, PID: 202, AppID: "hybrid_capture"}, evsApp)
+	defer connApp.Close()
+	connOther := newTestRPCClientAs(t, daemonB, PeerIdentity{UID: 12301, GID: 12301, PID: 201, AppID: "cluster_metrics"})
+	defer connOther.Close()
+
+	r := connApp.call(t, IPCRequest{Op: "start_receive", DurationSec: 180, DestSubdir: "traces", AppName: "Hybrid Capture"})
+	if !r.OK {
+		t.Fatalf("start_receive failed: %+v", r)
+	}
+	baseURL := fmt.Sprintf("https://127.0.0.1:%d", r.State.Port)
+
+	type prepRes struct {
+		code      int
+		sessionID string
+		token     string
+	}
+	prepCh := make(chan prepRes, 1)
+	go func() {
+		code, sid, tok := postPrepareUpload(t, senderHTTP, baseURL, "Phone", senderID.Fingerprint, "stalled.jsonl", 64, "application/json")
+		prepCh <- prepRes{code: code, sessionID: sid, token: tok}
+	}()
+
+	pendID := waitPendingTransferID(t, connApp)
+	drainEvents(evsApp)
+	if acc := connApp.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendID, Accept: true}); !acc.OK {
+		t.Fatalf("accept failed: %+v", acc)
+	}
+	pr := <-prepCh
+	if pr.code != http.StatusOK {
+		t.Fatalf("expected 200 OK prepare-upload, got %d", pr.code)
+	}
+
+	// Open an upload stream that sends 4 bytes and then stalls indefinitely.
+	bodyRd, bodyWr := io.Pipe()
+	defer bodyWr.Close()
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/localsend/v2/upload?sessionId=%s&fileId=f1&token=%s", baseURL, pr.sessionID, pr.token), bodyRd)
+		req.ContentLength = 64
+		resp, err := senderHTTP.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}()
+	_, _ = bodyWr.Write([]byte("1234"))
+
+	// Transition lease to Draining while transfer is stalled.
+	if dr := connApp.call(t, IPCRequest{Op: "stop_receive", IfIdle: true}); !dr.OK || !dr.State.Draining {
+		t.Fatalf("expected Draining=true, got %+v", dr.State)
+	}
+
+	// Watchdog must self-heal: emit transfer_done(error: Transfer timed out), clear 409 lock, release lease & disable firewall!
+	doneEv := waitTransferDoneEvent(t, evsApp)
+	if doneEv.OK || doneEv.Transfer == nil || doneEv.Transfer.State != "error" || !strings.Contains(doneEv.Transfer.Error, "timed out") {
+		t.Fatalf("expected stalled inbound transfer_done error, got %+v (tr=%+v)", doneEv, doneEv.Transfer)
+	}
+	_ = bodyWr.Close()
+
+	waitCondition(t, 2*time.Second, "stalled draining lease cleared and firewall disabled", func() bool {
+		st := connApp.call(t, IPCRequest{Op: "state"})
+		return !st.State.Draining && st.State.ReceiveOwner == "none" && !fwB.isActive()
+	})
+
+	// Another app can now cleanly acquire Receive (no stuck 409 lock!).
+	if r2 := connOther.call(t, IPCRequest{Op: "start_receive", DurationSec: 60}); !r2.OK {
+		t.Fatalf("expected other app to acquire receive after stall recovery, got %+v", r2)
+	}
+	connOther.call(t, IPCRequest{Op: "stop_receive"})
+}
+
 // --- Test Helpers ---
 
 func newMemMTLSClient(t *testing.T, id *Identity, mn *memNet) *http.Client {

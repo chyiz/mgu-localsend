@@ -104,19 +104,23 @@ type inboundBatch struct {
 	bytesTotal    int64
 	fileBytes     map[string]int64
 	delivered     []DeliveredFile
+	stallTimer    *time.Timer
 }
+
+const defaultInboundStallTimeout = 60 * time.Second
 
 // ProtocolEngine delegates LocalSend v1/v2/v2.2/v3 server and outbound transfers
 // to localgo while enforcing exclusive per-app Receive Leases, per-app verified-cert
 // trust, and direct atomic delivery into the receiving app's OAP data directory.
 type ProtocolEngine struct {
-	mu          sync.Mutex
-	identity    *Identity
-	settings    *SettingsStore
-	storage     *Storage
-	discovery   *Discovery
-	hooks       ProtocolHooks
-	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	mu                  sync.Mutex
+	identity            *Identity
+	settings            *SettingsStore
+	storage             *Storage
+	discovery           *Discovery
+	hooks               ProtocolHooks
+	dialContext         func(ctx context.Context, network, addr string) (net.Conn, error)
+	inboundStallTimeout time.Duration
 
 	server       *lgserver.Server
 	serverCfg    *lgconfig.Config
@@ -137,11 +141,80 @@ type ProtocolEngine struct {
 // NewProtocolEngine creates the localgo-backed protocol engine.
 func NewProtocolEngine(identity *Identity, settings *SettingsStore, storage *Storage, hooks ProtocolHooks) *ProtocolEngine {
 	return &ProtocolEngine{
-		identity:    identity,
-		settings:    settings,
-		storage:     storage,
-		hooks:       hooks,
-		deviceModel: "BMW iDrive",
+		identity:            identity,
+		settings:            settings,
+		storage:             storage,
+		hooks:               hooks,
+		deviceModel:         "BMW iDrive",
+		inboundStallTimeout: defaultInboundStallTimeout,
+	}
+}
+
+// SetInboundStallTimeout overrides the inactivity timeout for accepted inbound transfers (for tests).
+func (p *ProtocolEngine) SetInboundStallTimeout(d time.Duration) {
+	p.mu.Lock()
+	p.inboundStallTimeout = d
+	p.mu.Unlock()
+}
+
+func (p *ProtocolEngine) stopInboundStallTimerLocked() {
+	if p.inbound != nil && p.inbound.stallTimer != nil {
+		p.inbound.stallTimer.Stop()
+		p.inbound.stallTimer = nil
+	}
+}
+
+func (p *ProtocolEngine) resetInboundStallTimerLocked(transferID string) {
+	if p.inbound == nil || p.inbound.transferID != transferID {
+		return
+	}
+	if p.inbound.stallTimer != nil {
+		p.inbound.stallTimer.Stop()
+		p.inbound.stallTimer = nil
+	}
+	timeout := p.inboundStallTimeout
+	if timeout <= 0 {
+		return
+	}
+	p.inbound.stallTimer = time.AfterFunc(timeout, func() {
+		p.onInboundStalled(transferID)
+	})
+}
+
+func (p *ProtocolEngine) onInboundStalled(transferID string) {
+	p.mu.Lock()
+	if p.inbound == nil || p.inbound.transferID != transferID {
+		p.mu.Unlock()
+		return
+	}
+	p.stopInboundStallTimerLocked()
+	var stalledTr ActiveTransfer
+	if p.activeTr != nil {
+		stalledTr = *p.activeTr
+	} else {
+		stalledTr = ActiveTransfer{
+			TransferID:    transferID,
+			Direction:     "in",
+			PeerAlias:     p.inbound.senderAlias,
+			FilesDone:     p.inbound.filesDone,
+			FilesTotal:    p.inbound.filesTotal,
+			BytesTotal:    p.inbound.bytesTotal,
+			ownerClientID: p.inbound.ownerClientID,
+			ownerApp:      p.inbound.ownerPeer.AppID,
+		}
+	}
+	stalledTr.State = "error"
+	stalledTr.Error = "Transfer timed out"
+	p.inbound = nil
+	p.activeTr = nil
+	p.mu.Unlock()
+
+	p.storage.CleanIncomingTmp()
+	p.notifyTransferActive(false)
+	if p.hooks.OnTransferDone != nil {
+		p.hooks.OnTransferDone(stalledTr, nil)
+	} else {
+		p.notifyState()
 	}
 }
 
@@ -302,6 +375,7 @@ func (p *ProtocolEngine) StopServer() {
 	p.serving = false
 	p.pending = nil
 	p.pendingVerFP = ""
+	p.stopInboundStallTimerLocked()
 	p.inbound = nil
 	p.activeTr = nil
 	p.outCancel = nil
@@ -392,6 +466,7 @@ func (p *ProtocolEngine) AbortClientTransfers(clientID string) {
 			outCancel = p.outCancel
 			p.activeTr.State = "cancelled"
 		} else {
+			p.stopInboundStallTimerLocked()
 			p.inbound = nil
 			p.activeTr = nil
 			clearedInbound = true
@@ -462,6 +537,7 @@ func (p *ProtocolEngine) RespondIncoming(callerClientID, transferID string, acce
 			ownerClientID: ownerClientID,
 			ownerApp:      ownerPeer.AppID,
 		}
+		p.resetInboundStallTimerLocked(id)
 	}
 	p.pending = nil
 	p.pendingVerFP = ""
@@ -508,6 +584,7 @@ func (p *ProtocolEngine) CancelTransferForClient(callerClientID string) (int, er
 		cancelledTr := *p.activeTr
 		cancelledTr.State = "cancelled"
 		cancelledTr.Error = "Transfer cancelled"
+		p.stopInboundStallTimerLocked()
 		p.inbound = nil
 		p.activeTr = nil
 		p.mu.Unlock()
@@ -703,6 +780,7 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 			ownerClientID: policy.OwnerClientID,
 			ownerApp:      appID,
 		}
+		p.resetInboundStallTimerLocked(pt.ID)
 		p.mu.Unlock()
 		p.notifyTransferActive(true)
 		reg.Decide(pt.ID, true)
@@ -749,6 +827,7 @@ func (p *ProtocolEngine) handleProgressEvent(m map[string]interface{}) {
 		return
 	}
 	if p.inbound != nil {
+		p.resetInboundStallTimerLocked(p.inbound.transferID)
 		p.inbound.fileBytes[fileName] = written
 		var sum int64
 		for _, v := range p.inbound.fileBytes {
@@ -843,8 +922,11 @@ func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 			}
 			doneTr = &tr
 			deliveredBatch = append([]DeliveredFile(nil), p.inbound.delivered...)
+			p.stopInboundStallTimerLocked()
 			p.inbound = nil
 			p.activeTr = nil
+		} else {
+			p.resetInboundStallTimerLocked(transferID)
 		}
 	} else if deliverErr == nil && delivered.Path != "" {
 		// Inbound batch was cancelled while this file was finishing delivery — clean up.
@@ -880,6 +962,7 @@ func (p *ProtocolEngine) clearInboundIfMatching(id string) {
 	p.mu.Lock()
 	cleared := false
 	if p.inbound != nil && p.inbound.transferID == id {
+		p.stopInboundStallTimerLocked()
 		p.inbound = nil
 		p.activeTr = nil
 		cleared = true

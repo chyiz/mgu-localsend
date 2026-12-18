@@ -15,7 +15,8 @@ import (
 	"time"
 )
 
-const DaemonVersion = "0.2.2"
+// DaemonVersion is injected at build time from daemon/component.json via -ldflags.
+var DaemonVersion = "dev"
 
 // ReceiveLease represents the single exclusive Receive session owned by one IPC client.
 type ReceiveLease struct {

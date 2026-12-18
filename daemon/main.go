@@ -16,7 +16,7 @@ import (
 
 func main() {
 	sockPath := flag.String("socket", "/run/mgu-localsend/localsend.sock", "Unix socket path (when not systemd socket-activated)")
-	dataDir := flag.String("data-dir", "/var/opt/mgu-localsend", "Persistent data directory for identity, settings, and inbox/outbox")
+	dataDir := flag.String("data-dir", "/var/opt/mgu-localsend", "Persistent data directory for identity, settings, and temporary transfer staging")
 	iface := flag.String("iface", "wlan_bridge", "Network interface for LocalSend traffic")
 	port := flag.Int("port", LocalSendDefaultPort, "LocalSend TCP/UDP port (default 53317)")
 	oapRoot := flag.String("oap-root", "/var/opt/public/oap", "BMW OAP apps root directory")
