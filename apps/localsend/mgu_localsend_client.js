@@ -341,6 +341,8 @@ class LocalSendClient extends EventEmitter {
     // --- Session Diagnostics (restricted by daemon SO_PEERCRED to standalone localsend app) ---
     debugStatus() { return this.request('debug_status'); }
     debugForceReset() { return this.request('debug_force_reset'); }
+    setDebugLog(enabled) { return this.request('set_debug_log', { debugLog: !!enabled }); }
+    getDebugLog() { return this.request('debug_get_log'); }
 }
 
 /**

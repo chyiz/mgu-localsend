@@ -88,7 +88,7 @@ class MockClient extends EventEmitter {
         this.calls = [];
         this.debugCalls = 0;
         this.state = {
-            version: '0.2.4',
+            version: '0.2.5',
             protocolVersion: '2.2',
             alias: 'Happy Apple',
             fingerprint: 'AABBCC',
@@ -100,11 +100,13 @@ class MockClient extends EventEmitter {
             busy: false,
             remainingSec: 0,
             autoAcceptTrusted: false,
+            debugLog: false,
             peers: [],
             trusted: [{ fingerprint: 'PEER1', alias: 'Clean Lemon', deviceModel: 'iPhone' }]
         };
         this.debugSnapshot = {
             sharingActive: true,
+            debugLog: false,
             localIp: '172.16.222.100',
             port: 53317,
             peerCount: 1,
@@ -241,6 +243,7 @@ class MockClient extends EventEmitter {
         this.calls.push(['debugForceReset']);
         this.debugSnapshot = {
             sharingActive: false,
+            debugLog: !!this.state.debugLog,
             port: 53317,
             peerCount: 0,
             discoveryLeaseCount: 0,
@@ -259,6 +262,16 @@ class MockClient extends EventEmitter {
             activeTransfer: null
         });
         return Promise.resolve({ ok: true, debug: this.debugSnapshot, state: this.state });
+    }
+    setDebugLog(enabled) {
+        this.calls.push(['setDebugLog', !!enabled]);
+        this.state = Object.assign({}, this.state, { debugLog: !!enabled });
+        this.debugSnapshot = Object.assign({}, this.debugSnapshot, { debugLog: !!enabled });
+        return Promise.resolve({ ok: true, debug: this.debugSnapshot, state: this.state });
+    }
+    getDebugLog() {
+        this.calls.push(['getDebugLog']);
+        return Promise.resolve({ ok: true, logText: '2026-12-18T14:00:00Z INFO daemon test line\n' });
     }
 }
 
@@ -531,19 +544,47 @@ async function run() {
         await ui.close('ABOUT');
         ok('Settings, local Auto-Off Timer, Session Diagnostics (2-tap reset), and About work');
 
-        // 7b. Older incompatible daemon version prompts update and refuses incompatible RPCs
-        var callsBeforeOld = client.calls.length;
+        // 7b. Diagnostic Logging toggle & Send Diagnostic Log flow
+        fs.writeFileSync(path.join(dataDir, 'localsend.log'), '2026-12-18T14:00:00Z INFO app test line\n', 'utf8');
+        await ui.click('TB_SETTINGS');
+        await ui.click('SET_DIAG');
+        assert.ok(/Off/.test(ui.rows.BTN_DIAG_LOG.Text2ndRow));
+        await ui.click('BTN_DIAG_LOG');
+        assert.strictEqual(client.state.debugLog, true);
+        assert.ok(/On/.test(ui.rows.BTN_DIAG_LOG.Text2ndRow));
+        await ui.click('BTN_DIAG_SEND_LOG');
+        assert.strictEqual(ctrl.activeTab, 'send');
+        assert.ok(ctrl.sendSelection && ctrl.sendSelection.isTempLog === true);
+        var tempLogPath = ctrl.sendSelection.path;
+        assert.strictEqual(fs.existsSync(tempLogPath), true);
+        var logBody = fs.readFileSync(tempLogPath, 'utf8');
+        assert.ok(logBody.indexOf('app test line') >= 0);
+        assert.ok(logBody.indexOf('daemon test line') >= 0);
+        await ui.click('SND_PEER_0');
+        client.emit('transfer_done', {
+            ok: true,
+            transfer: { direction: 'out', state: 'done', peerAlias: 'Clean Lemon', currentFile: ctrl.sendSelection.name, filesDone: 1, filesTotal: 1 }
+        });
+        assert.strictEqual(fs.existsSync(tempLogPath), false, 'temp diagnostic log must be cleaned up after send');
+        assert.strictEqual(ctrl.sendSelection, null);
+        ok('Diagnostic logging toggle and Send Diagnostic Log bundle + cleanup work');
+
+        // 7c. Older incompatible daemon version prompts update and refuses incompatible RPCs
         await ui.click('TB_RECEIVE');
-        client.pushState({ version: '0.2.2', receiving: false, receiveOwner: 'none' });
+        var callsBeforeOld = client.calls.length;
+        client.pushState({ version: '0.2.4', receiving: false, receiveOwner: 'none' });
         assert.strictEqual(ui.texts.RCV_STATUS, 'Service update required');
         assert.ok(/Update MGU LocalSend Service/.test(ui.texts.RCV_HINT));
         await ui.click('BTN_TOGGLE_RCV');
         assert.strictEqual(client.calls.length, callsBeforeOld, 'must not call startReceive against older daemon');
-        client.pushState({ version: '0.2.4' });
+        client.pushState({ version: '0.2.5' });
         ok('incompatible lower daemon version is rejected cleanly with update prompt');
 
         // 8. End-User-First UI Copy Audit across all normal operational screens (excluding ABOUT credits & DIAGNOSTICS debug screen)
-        var diagKeys = { DIAG_HDR: 1, DIAG_SUMMARY: 1, DIAG_CLIENTS: 1, DIAG_NOTICE: 1, BTN_DIAG_REFRESH: 1, BTN_DIAG_RESET: 1 };
+        var diagKeys = {
+            DIAG_HDR: 1, DIAG_SUMMARY: 1, DIAG_CLIENTS: 1, DIAG_NOTICE: 1,
+            BTN_DIAG_REFRESH: 1, BTN_DIAG_LOG: 1, BTN_DIAG_SEND_LOG: 1, BTN_DIAG_RESET: 1
+        };
         var normalTexts = [];
         Object.keys(ui.texts).forEach(function (k) {
             if (k.indexOf('ABT_') !== 0 && !diagKeys[k]) {

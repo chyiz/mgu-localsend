@@ -11,10 +11,12 @@
  *
  * Strict Node 8.16.2 compatibility: no optional chaining, no ??, no object spread.
  */
+var fs = require('fs');
+var path = require('path');
 var LocalFileStore = require('./local_files').LocalFileStore;
 var meetsMinVersion = require('./mgu_localsend_client').meetsMinVersion;
 
-var MIN_DAEMON_VERSION = '0.2.4';
+var MIN_DAEMON_VERSION = '0.2.5';
 var PAGE_SIZE = 8;
 var PEER_SLOTS = 5;
 var TRUSTED_SLOTS = 6;
@@ -79,7 +81,7 @@ function friendlyError(err) {
     if (/read-only|write-protected|EROFS/i.test(raw)) return 'The USB drive is read-only or write-protected.';
     if (/Could not copy file to USB/i.test(raw)) return 'Could not copy file to the USB drive.';
     if (/USB drive/i.test(raw)) return 'Insert a USB drive and try again.';
-    if (/storage limit|free disk space|free space/i.test(raw)) return 'Not enough storage space left on the car. Remove saved files in Settings.';
+    if (/storage limit|free disk space|free space|EDQUOT|disk quota/i.test(raw)) return 'Not enough storage space left on the car. Remove saved files in Settings.';
     if (/cancelled|canceled/i.test(raw)) return 'Transfer cancelled.';
     if (/connect|ENOENT|ECONNREFUSED|not running|timed out|timeout|closed/i.test(raw)) return 'LocalSend Service is unavailable. Check MGU Store.';
     if (/403|permission denied|not owner|cannot cancel|restricted/i.test(raw) || (err && err.status === 403)) {
@@ -93,13 +95,16 @@ function LocalSendUIController(opts) {
     this.ui = opts.ui;
     this.client = opts.client;
     this.settings = opts.settings || null;
+    this.dataDir = opts.dataDir || '';
+    this.tmpDir = opts.tmpDir || '/tmp';
     this.autoOffSecFallback = 300;
     this.files = opts.fileStore || new LocalFileStore({
         dataDir: opts.dataDir,
         usbRoot: opts.usbRoot || '/media'
     });
     this.log = opts.log || { info: function () {}, warn: function () {}, error: function () {} };
-    this.appVersion = opts.version || '0.2.3';
+    this.appVersion = opts.version || '0.2.5';
+    this._diagLogTempPath = '';
     this.setToolbarIcon = opts.setToolbarIcon || null;
     this.toolbarIcons = {
         TB_RECEIVE: 'tab_receive_active.png',
@@ -210,6 +215,8 @@ LocalSendUIController.prototype.init = function () {
     var self = this;
     var ui = this.ui;
 
+    this._sweepStaleDiagLogs();
+    this.log.info('localsend started v' + this.appVersion + ' dataDir=' + (this.dataDir || '(none)'));
     this.refreshLocalStorage();
     this.refreshUsbDrives();
 
@@ -301,6 +308,8 @@ LocalSendUIController.prototype.init = function () {
 
     // Session Diagnostics sub-screen
     ui.onClick('BTN_DIAG_REFRESH', function () { return self.refreshDiagnostics(); });
+    ui.onClick('BTN_DIAG_LOG', function () { return self.onToggleDebugLog(); });
+    ui.onClick('BTN_DIAG_SEND_LOG', function () { return self.onSendDiagnosticLog(); });
     ui.onClick('BTN_DIAG_RESET', function () { return self.onForceResetSession(); });
 
     // Visibility listener: release idle sessions when user leaves MGU LocalSend (e.g. for Navigation),
@@ -335,6 +344,7 @@ LocalSendUIController.prototype.init = function () {
     // Client event subscriptions
     this.client.on('connected', function () {
         self.connected = true;
+        self.log.info('Connected to LocalSend daemon');
         self.render();
     });
     this.client.on('disconnected', function () {
@@ -343,7 +353,11 @@ LocalSendUIController.prototype.init = function () {
         self.receiveExpiresAtMs = 0;
         self.sendDiscoveryLease = false;
         self.ownOutboundSend = false;
+        self.log.warn('Disconnected from LocalSend daemon');
         self.render();
+    });
+    this.client.on('socketError', function (err) {
+        self.log.warn('LocalSend socket error: ' + (err && err.message || err));
     });
     this.client.on('state', function (st) {
         self.connected = true;
@@ -574,16 +588,24 @@ LocalSendUIController.prototype.handleTransferDone = function (ev) {
             var msg = count === 1
                 ? 'Saved ' + firstFile + ' to Received Files'
                 : 'Saved ' + count + ' files to Received Files';
+            this.log.info('Receive complete: count=' + count + ' bytes=' + (tr.bytesTotal || 0) + ' from=' + (tr.peerAlias || 'device'));
             this.setReceiveNotice(msg);
             this.showStatusPopup(count > 1 ? 'Files Received' : 'File Received', msg);
         } else if (tr.state === 'cancelled') {
+            this.log.info('Receive cancelled');
             this.setReceiveNotice('Transfer cancelled');
         } else if (tr.error) {
+            this.log.warn('Receive failed: ' + tr.error);
             this.setReceiveNotice(friendlyError(tr.error));
         }
     } else if (tr.direction === 'out') {
         if (!this.ownOutboundSend) return;
         this.ownOutboundSend = false;
+        var sentWasTempLog = !!(this.sendSelection && this.sendSelection.isTempLog);
+        if (sentWasTempLog) {
+            this._cleanupDiagLogTemp();
+            this.sendSelection = null;
+        }
         if (this.activeTab !== 'send' && this.sendDiscoveryLease && this.connected) {
             this.sendDiscoveryLease = false;
             this.client.stopDiscovery().catch(function () {});
@@ -593,11 +615,14 @@ LocalSendUIController.prototype.handleTransferDone = function (ev) {
             var okMsg = outCount > 1
                 ? 'Sent ' + outCount + ' files to ' + (tr.peerAlias || 'device')
                 : 'Sent ' + (tr.currentFile || 'file') + ' to ' + (tr.peerAlias || 'device');
+            this.log.info('Send complete: files=' + outCount + ' bytes=' + (tr.bytesTotal || 0) + ' to=' + (tr.peerAlias || 'device'));
             this.setSendNotice(okMsg);
             this.showStatusPopup(outCount > 1 ? 'Files Sent' : 'File Sent', okMsg);
         } else if (tr.state === 'cancelled') {
+            this.log.info('Send cancelled');
             this.setSendNotice('Transfer cancelled');
         } else if (tr.error) {
+            this.log.warn('Send failed: ' + tr.error);
             this.setSendNotice(friendlyError(tr.error));
         }
     }
@@ -656,6 +681,7 @@ LocalSendUIController.prototype.onToggleReceive = function () {
     }).catch(function (err) {
         self.receiveExplicitActive = false;
         self.receiveExpiresAtMs = 0;
+        self.log.warn('startReceive failed: ' + (err && err.message || err));
         self.setReceiveNotice(friendlyError(err));
         self.render();
     });
@@ -731,11 +757,13 @@ LocalSendUIController.prototype.onPeerClick = function (idx) {
     this.setSendNotice('Sending ' + sel.name + ' to ' + peer.alias + '...');
     this.renderMain();
 
+    this.log.info('Starting send: file=' + sel.name + ' size=' + (sel.size || 0) + ' peer=' + (peer.alias || peer.id));
     return this.client.sendFile(peer.id, sel.path, { title: sel.name }).then(function (r) {
         if (r && r.state) self.state = r.state;
         self.renderMain();
     }).catch(function (err) {
         self.ownOutboundSend = false;
+        self.log.warn('sendFile failed: ' + (err && err.message || err) + (err && err.status ? ' status=' + err.status : ''));
         self.setSendNotice(friendlyError(err));
         self.renderMain();
     });
@@ -1019,6 +1047,131 @@ LocalSendUIController.prototype.refreshDiagnostics = function () {
     });
 };
 
+LocalSendUIController.prototype._sweepStaleDiagLogs = function () {
+    var uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+    var prefix = 'mgu_localsend_log_' + uid + '_';
+    try {
+        if (!this.tmpDir || !fs.existsSync(this.tmpDir)) return;
+        var entries = fs.readdirSync(this.tmpDir);
+        for (var i = 0; i < entries.length; i++) {
+            if (entries[i].indexOf(prefix) === 0) {
+                try { fs.unlinkSync(path.join(this.tmpDir, entries[i])); } catch (e) {}
+            }
+        }
+    } catch (e) {}
+};
+
+LocalSendUIController.prototype._cleanupDiagLogTemp = function () {
+    if (!this._diagLogTempPath) return;
+    try { fs.unlinkSync(this._diagLogTempPath); } catch (e) {}
+    this._diagLogTempPath = '';
+};
+
+LocalSendUIController.prototype._readLocalAppLogTail = function (maxBytes) {
+    if (!this.dataDir) return '';
+    var p = path.join(this.dataDir, 'localsend.log');
+    var prev = p + '.1';
+    var parts = [];
+    try { if (fs.existsSync(prev)) parts.push(fs.readFileSync(prev, 'utf8')); } catch (e) {}
+    try { if (fs.existsSync(p)) parts.push(fs.readFileSync(p, 'utf8')); } catch (e) {}
+    var text = parts.join('');
+    if (text.length > maxBytes) {
+        var sliced = text.slice(text.length - maxBytes);
+        var nl = sliced.indexOf('\n');
+        return nl >= 0 ? sliced.slice(nl + 1) : sliced;
+    }
+    return text;
+};
+
+LocalSendUIController.prototype.onToggleDebugLog = function () {
+    var self = this;
+    if (!this.connected || typeof this.client.setDebugLog !== 'function') {
+        this.diagNotice = 'LocalSend Service is unavailable.';
+        this.renderDiagnostics();
+        return Promise.resolve();
+    }
+    var cur = !!((this.diagSnapshot && this.diagSnapshot.debugLog) || (this.state && this.state.debugLog));
+    var next = !cur;
+    return this.client.setDebugLog(next).then(function (r) {
+        if (r && r.state) self.state = r.state;
+        if (r && r.debug) self.diagSnapshot = r.debug;
+        self.log.info('Diagnostic logging ' + (next ? 'enabled' : 'disabled'));
+        self.diagNotice = next
+            ? 'Detailed diagnostic logging enabled.'
+            : 'Detailed diagnostic logging turned off.';
+        self.renderDiagnostics();
+    }).catch(function (err) {
+        self.log.warn('setDebugLog failed: ' + (err && err.message || err));
+        self.diagNotice = friendlyError(err);
+        self.renderDiagnostics();
+    });
+};
+
+LocalSendUIController.prototype.onSendDiagnosticLog = function () {
+    var self = this;
+    if (!this.connected) {
+        this.diagNotice = 'LocalSend Service is unavailable.';
+        this.renderDiagnostics();
+        return Promise.resolve();
+    }
+    if (this.isDaemonIncompatible()) {
+        this.diagNotice = 'Update MGU LocalSend Service in MGU Store first.';
+        this.renderDiagnostics();
+        return Promise.resolve();
+    }
+
+    var daemonLogPromise = typeof this.client.getDebugLog === 'function'
+        ? this.client.getDebugLog().then(function (r) { return (r && r.logText) ? String(r.logText) : ''; })
+            .catch(function (err) {
+                self.log.warn('getDebugLog failed: ' + (err && err.message || err));
+                return '(daemon log unavailable: ' + (err && err.message || err) + ')';
+            })
+        : Promise.resolve('');
+
+    return daemonLogPromise.then(function (daemonText) {
+        var appText = self._readLocalAppLogTail(32 * 1024);
+        var st = self.state || {};
+        var stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        var report = [
+            '=== MGU LocalSend Diagnostic Log ===',
+            'Timestamp: ' + new Date().toISOString(),
+            'App Version: ' + self.appVersion,
+            'Service Version: ' + (st.version || 'unknown'),
+            'Verbose Logging: ' + (st.debugLog ? 'on' : 'off'),
+            'Received Files: ' + self.inboxItems.length + ' (' + formatBytes(self.inboxTotalBytes) + ')',
+            '',
+            '--- App Log (localsend.log) ---',
+            appText || '(empty)',
+            '',
+            '--- Service Log (daemon.log) ---',
+            daemonText || '(empty)',
+            ''
+        ].join('\n');
+
+        var uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+        var fileName = 'mgu_localsend_log_' + stamp + '.txt';
+        var tmpPath = path.join(self.tmpDir, 'mgu_localsend_log_' + uid + '_' + Date.now() + '.txt');
+        self._cleanupDiagLogTemp();
+        fs.writeFileSync(tmpPath, report, { encoding: 'utf8', mode: 0o640 });
+        self._diagLogTempPath = tmpPath;
+
+        self.sendSelection = {
+            path: tmpPath,
+            name: fileName,
+            size: Buffer.byteLength(report, 'utf8'),
+            sourceLabel: 'Diagnostic Log',
+            isTempLog: true
+        };
+        self.setSendNotice('Choose your phone below to send the diagnostic log.');
+        self.ui.close('DIAGNOSTICS');
+        self.switchTab('send');
+    }).catch(function (err) {
+        self.log.warn('onSendDiagnosticLog failed: ' + (err && err.message || err));
+        self.diagNotice = friendlyError(err);
+        self.renderDiagnostics();
+    });
+};
+
 LocalSendUIController.prototype.onForceResetSession = function () {
     var self = this;
     if (!this.connected) return Promise.resolve();
@@ -1045,6 +1198,7 @@ LocalSendUIController.prototype.openAbout = function () {
 };
 
 LocalSendUIController.prototype.onVehicleSleep = function () {
+    this._cleanupDiagLogTemp();
     this.receiveExplicitActive = false;
     this.sendDiscoveryLease = false;
     if (this._bgTimer) {
@@ -1537,6 +1691,17 @@ LocalSendUIController.prototype.renderDiagnostics = function () {
     ui.cells('BTN_DIAG_REFRESH', 0, {
         Text1stRow: 'Refresh Status',
         Text2ndRow: 'Update current session and transfer owners'
+    });
+    var debugOn = !!((dbg && dbg.debugLog) || (this.state && this.state.debugLog));
+    ui.cells('BTN_DIAG_LOG', 0, {
+        Text1stRow: 'Diagnostic Logging',
+        Text2ndRow: debugOn
+            ? 'On - Detailed activity saved for troubleshooting'
+            : 'Off - Basic errors only'
+    });
+    ui.cells('BTN_DIAG_SEND_LOG', 0, {
+        Text1stRow: 'Send Diagnostic Log',
+        Text2ndRow: 'Send troubleshooting log to your phone'
     });
     var armed = this.isConfirmArmed('diag_reset');
     ui.cells('BTN_DIAG_RESET', 0, {

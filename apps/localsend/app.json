@@ -22,7 +22,7 @@
   "mguHmi": ["ID7"],
   "kitModules": ["toolbar_icon"],
   "requires": {
-    "mgu-localsend": "0.2.4"
+    "mgu-localsend": "0.2.5"
   },
   "signals": {
     "de.bmw.infrastructure.VehicleCondition": {
@@ -184,6 +184,8 @@
         ["text3", "DIAG_CLIENTS", ""],
         ["text", "DIAG_NOTICE", "", {"2": 0}],
         ["tworow", "BTN_DIAG_REFRESH", "Refresh Status"],
+        ["tworow", "BTN_DIAG_LOG", "Diagnostic Logging"],
+        ["tworow", "BTN_DIAG_SEND_LOG", "Send Diagnostic Log"],
         ["tworow", "BTN_DIAG_RESET", "Reset Active Session"]
       ]
     },
