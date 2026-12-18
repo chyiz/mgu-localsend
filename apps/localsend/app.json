@@ -4,10 +4,10 @@
   "description": "Unofficial LocalSend-compatible two-way wireless file sharing between your phone or laptop and BMW iDrive over car Wi-Fi",
   "version": "0.2.4",
   "startType": "manually",
-  "license": "GPL-3.0-only",
+  "license": "MIT",
   "vendor": "chyiz",
   "bundleNotices": [
-    "MGU LocalSend - Unofficial LocalSend-compatible client for BMW iDrive (GPL-3.0, see LICENSE).",
+    "MGU LocalSend - Unofficial LocalSend-compatible client for BMW iDrive (MIT License, see LICENSE).",
     "Copyright (c) 2026 chyiz (https://github.com/chyiz)",
     "",
     "Bundled & linked open-source dependencies retain their upstream licenses:",
@@ -22,7 +22,7 @@
   "mguHmi": ["ID7"],
   "kitModules": ["toolbar_icon"],
   "requires": {
-    "mgu-localsend": "0.2.3"
+    "mgu-localsend": "0.2.4"
   },
   "signals": {
     "de.bmw.infrastructure.VehicleCondition": {

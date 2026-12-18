@@ -39,8 +39,8 @@ Copy `client/mgu_localsend_client.js` into your app folder. Do **not** add `mgu-
 ```js
 var localsend = require('./mgu_localsend_client');
 
-localsend.isAvailable().then(function (ok) {
-    if (!ok) return; // Hide button or prompt user to install MGU LocalSend Service
+localsend.probeService({ minVersion: '0.2.4' }).then(function (info) {
+    if (!info.available || !info.compatible) return; // Prompt to install or update MGU LocalSend Service
 
     var client = new localsend.LocalSendClient({ autoReconnect: false });
     client.on('connected', function () {
@@ -96,7 +96,7 @@ npm test        # Runs Go tests (-race) and Node client/UI tests
 
 ## Open-Source Credits & License
 
-- **MGU LocalSend** — Licensed under **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE).
+- **MGU LocalSend** (service, app, and `client/mgu_localsend_client.js`) — Licensed under the **MIT License** — see [LICENSE](LICENSE). Third-party apps embedding `mgu_localsend_client.js` may use any license (open-source or proprietary).
 - [**localgo**](https://github.com/bethropolis/localgo) ([fork](https://github.com/chyiz/localgo)) — MIT License. LocalSend protocol, discovery, and transfer library.
 - [**idrive7-apps kit**](https://github.com/cauliflowermossgrape/idrive7-apps) — MIT License. BMW iDrive 7 OAP runtime and build tools.
 - [**LocalSend Protocol Specification**](https://github.com/localsend/protocol) — Apache-2.0 License.

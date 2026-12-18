@@ -55,18 +55,37 @@ async function run() {
     assert.strictEqual(absent, false);
     ok('isAvailable returns false when socket missing');
 
-    // 2. isAvailable returns true when daemon answers ping.
+    // 2. probeService & isAvailable validate daemon availability and minimum version.
     var present = await clientLib.isAvailable({
+        minVersion: '0.2.4',
         connectFn: function () {
             return new MockDuplex(function (req) {
-                if (req.op === 'ping') return { type: 'reply', rid: req.rid, ok: true, version: '0.2.3', state: { active: false } };
+                if (req.op === 'ping') return { type: 'reply', rid: req.rid, ok: true, version: '0.2.4', state: { active: false } };
                 if (req.op === 'state') return { type: 'reply', rid: req.rid, ok: true, state: { active: false } };
                 return { type: 'reply', rid: req.rid, ok: false, error: 'unexpected' };
             });
         }
     });
     assert.strictEqual(present, true);
-    ok('isAvailable returns true when ping succeeds');
+    var oldProbe = await clientLib.probeService({
+        minVersion: '0.2.4',
+        connectFn: function () {
+            return new MockDuplex(function (req) {
+                if (req.op === 'ping') return { type: 'reply', rid: req.rid, ok: true, version: '0.2.2', state: { active: false } };
+                return { type: 'reply', rid: req.rid, ok: true, state: { active: false } };
+            });
+        }
+    });
+    assert.strictEqual(oldProbe.available, true);
+    assert.strictEqual(oldProbe.version, '0.2.2');
+    assert.strictEqual(oldProbe.compatible, false);
+    assert.strictEqual(clientLib.compareSemver('0.2.4', '0.2.3'), 1);
+    assert.strictEqual(clientLib.compareSemver('0.2.10', '0.2.4'), 1);
+    assert.strictEqual(clientLib.compareSemver('0.2.3', '0.2.4'), -1);
+    assert.strictEqual(clientLib.compareSemver('0.2.4', '0.2.4'), 0);
+    assert.strictEqual(clientLib.meetsMinVersion('0.2.4', '0.2.4'), true);
+    assert.strictEqual(clientLib.meetsMinVersion('0.2.2', '0.2.4'), false);
+    ok('probeService, isAvailable, and semver version checks handle compatible and older daemons');
 
     // 3. One-shot quickSend & quickSendMultiple close transient socket immediately after reply.
     var lastStream = null;

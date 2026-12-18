@@ -20,7 +20,7 @@
       "icon": "icon.png",
       "mguHmi": ["ID7"],
       "requires": {
-        "mgu-localsend": "0.2.3"
+        "mgu-localsend": "0.2.4"
       },
       "uninstallable": true,
       "title": "MGU LocalSend",

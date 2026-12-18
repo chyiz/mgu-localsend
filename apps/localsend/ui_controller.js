@@ -12,7 +12,9 @@
  * Strict Node 8.16.2 compatibility: no optional chaining, no ??, no object spread.
  */
 var LocalFileStore = require('./local_files').LocalFileStore;
+var meetsMinVersion = require('./mgu_localsend_client').meetsMinVersion;
 
+var MIN_DAEMON_VERSION = '0.2.4';
 var PAGE_SIZE = 8;
 var PEER_SLOTS = 5;
 var TRUSTED_SLOTS = 6;
@@ -109,8 +111,10 @@ function LocalSendUIController(opts) {
     this.state = null;
     this.activeTab = 'receive'; // 'receive' | 'send' | 'settings'
     this.receiveExplicitActive = false;
+    this.receiveExpiresAtMs = 0;
     this.sendDiscoveryLease = false;
     this.ownOutboundSend = false;
+    this._usbCopyBusy = false;
     this._bgTimer = null;
 
     // Temporary inline notices
@@ -171,6 +175,27 @@ LocalSendUIController.prototype.refreshLocalStorage = function () {
 
 LocalSendUIController.prototype.refreshUsbDrives = function () {
     this.usbDrives = this.files.listUsbDrives();
+};
+
+LocalSendUIController.prototype.isDaemonIncompatible = function () {
+    return !!(this.connected && this.state && !meetsMinVersion(this.state.version, MIN_DAEMON_VERSION));
+};
+
+LocalSendUIController.prototype._syncReceiveCountdown = function (st) {
+    if (st && st.receiving && st.receiveOwner === 'self' && st.remainingSec > 0) {
+        this.receiveExpiresAtMs = Date.now() + Number(st.remainingSec) * 1000;
+    } else {
+        this.receiveExpiresAtMs = 0;
+    }
+};
+
+LocalSendUIController.prototype.getRemainingReceiveSec = function () {
+    var st = this.state;
+    if (!st || !st.receiving || st.receiveOwner !== 'self') return 0;
+    if (this.receiveExpiresAtMs > 0) {
+        return Math.max(0, Math.ceil((this.receiveExpiresAtMs - Date.now()) / 1000));
+    }
+    return Math.max(0, Number(st.remainingSec) || 0);
 };
 
 LocalSendUIController.prototype.isAnyScreenVisible = function () {
@@ -281,13 +306,16 @@ LocalSendUIController.prototype.init = function () {
     // Visibility listener: release idle sessions when user leaves MGU LocalSend (e.g. for Navigation),
     // while allowing an in-flight inbound transfer to finish cleanly in the background (ifIdle: true).
     if (typeof ui.onVisible === 'function') {
-        ui.onVisible(function (_stateName, on) {
+        ui.onVisible(function (stateName, on) {
             if (on) {
                 if (self._bgTimer) {
                     clearTimeout(self._bgTimer);
                     self._bgTimer = null;
                 }
-                if (self.activeTab === 'send' && self.connected && !self.sendDiscoveryLease) {
+                if (stateName === 'MAIN') {
+                    self.refreshLocalStorage();
+                }
+                if (self.activeTab === 'send' && self.connected && !self.isDaemonIncompatible() && !self.sendDiscoveryLease) {
                     self.startSendDiscovery();
                 }
                 self.render();
@@ -312,6 +340,7 @@ LocalSendUIController.prototype.init = function () {
     this.client.on('disconnected', function () {
         self.connected = false;
         self.receiveExplicitActive = false;
+        self.receiveExpiresAtMs = 0;
         self.sendDiscoveryLease = false;
         self.ownOutboundSend = false;
         self.render();
@@ -319,6 +348,7 @@ LocalSendUIController.prototype.init = function () {
     this.client.on('state', function (st) {
         self.connected = true;
         self.state = st;
+        self._syncReceiveCountdown(st);
         if (!st || (!st.receiving && !st.draining)) {
             self.receiveExplicitActive = false;
         }
@@ -333,6 +363,7 @@ LocalSendUIController.prototype.init = function () {
     });
     this.client.on('receive_revoked', function (ev) {
         self.receiveExplicitActive = false;
+        self.receiveExpiresAtMs = 0;
         if (self.state) {
             self.state = Object.assign({}, self.state, {
                 receiving: false,
@@ -418,7 +449,7 @@ LocalSendUIController.prototype.switchTab = function (tab) {
     if (tab === 'send') {
         this.refreshLocalStorage();
         this.refreshUsbDrives();
-        if (this.connected && !this.sendDiscoveryLease) {
+        if (this.connected && !this.isDaemonIncompatible() && !this.sendDiscoveryLease) {
             this.startSendDiscovery();
         }
     } else if (prev === 'send' && this.sendDiscoveryLease) {
@@ -437,6 +468,11 @@ LocalSendUIController.prototype.switchTab = function (tab) {
 LocalSendUIController.prototype.startSendDiscovery = function () {
     var self = this;
     if (!this.connected) return Promise.resolve();
+    if (this.isDaemonIncompatible()) {
+        this.setSendNotice('Update MGU LocalSend Service in MGU Store to send files.');
+        this.renderMain();
+        return Promise.resolve();
+    }
     this.sendDiscoveryLease = true;
     return this.client.startDiscovery(180).then(function (resp) {
         if (resp && resp.state) self.state = resp.state;
@@ -577,12 +613,21 @@ LocalSendUIController.prototype.onToggleReceive = function () {
         this.renderMain();
         return Promise.resolve();
     }
+    if (this.isDaemonIncompatible()) {
+        this.setReceiveNotice('Update MGU LocalSend Service in MGU Store to receive files.');
+        this.renderMain();
+        return Promise.resolve();
+    }
     var st = this.state;
     var ownsRcv = !!(st && (st.receiving || st.draining) && st.receiveOwner === 'self');
     if (ownsRcv || this.receiveExplicitActive) {
         this.receiveExplicitActive = false;
+        this.receiveExpiresAtMs = 0;
         return this.client.stopReceive({ ifIdle: false }).then(function (r) {
-            if (r && r.state) self.state = r.state;
+            if (r && r.state) {
+                self.state = r.state;
+                self._syncReceiveCountdown(r.state);
+            }
             self.setReceiveNotice('');
             self.render();
         }).catch(function (err) {
@@ -602,11 +647,15 @@ LocalSendUIController.prototype.onToggleReceive = function () {
         destSubdir: 'received',
         appName: 'LocalSend'
     }).then(function (r) {
-        if (r && r.state) self.state = r.state;
+        if (r && r.state) {
+            self.state = r.state;
+            self._syncReceiveCountdown(r.state);
+        }
         self.setReceiveNotice('');
         self.render();
     }).catch(function (err) {
         self.receiveExplicitActive = false;
+        self.receiveExpiresAtMs = 0;
         self.setReceiveNotice(friendlyError(err));
         self.render();
     });
@@ -745,8 +794,9 @@ LocalSendUIController.prototype.onClearInbox = function () {
 };
 
 LocalSendUIController.prototype.onCopyDetailToUSB = function () {
+    var self = this;
     var item = this.selectedInboxItem;
-    if (!item) return Promise.resolve();
+    if (!item || this._usbCopyBusy) return Promise.resolve();
     this.refreshUsbDrives();
     if (!this.usbDrives.length) {
         this.detailStatus = 'Insert a USB drive first to copy this file.';
@@ -754,15 +804,29 @@ LocalSendUIController.prototype.onCopyDetailToUSB = function () {
         return Promise.resolve();
     }
     var drive = this.usbDrives[0].name;
-    try {
-        var res = this.files.copyReceivedToUsb(item.fileName, drive);
-        this.detailStatus = 'Saved to ' + res.displayPath;
-        this.showStatusPopup('Copied to USB Drive', 'Saved ' + res.fileName + ' to ' + drive + '/LocalSend');
-    } catch (err) {
-        this.detailStatus = friendlyError(err);
-    }
+    this._usbCopyBusy = true;
+    this.detailStatus = 'Copying to ' + drive + '... 0%';
     this.renderFileDetails();
-    return Promise.resolve();
+    var lastPct = -1;
+    return this.files.copyReceivedToUsb(item.fileName, drive, {
+        onProgress: function (pct) {
+            if (pct !== lastPct && (pct === 100 || pct - lastPct >= 10 || lastPct < 0)) {
+                lastPct = pct;
+                self.detailStatus = 'Copying to ' + drive + '... ' + pct + '%';
+                self.renderFileDetails();
+            }
+        }
+    }).then(function (res) {
+        self._usbCopyBusy = false;
+        self.detailStatus = 'Saved to ' + res.displayPath;
+        self.showStatusPopup('Copied to USB Drive', 'Saved ' + res.fileName + ' to ' + drive + '/LocalSend');
+        self.renderFileDetails();
+    }).catch(function (err) {
+        self._usbCopyBusy = false;
+        self.log.warn('copyReceivedToUsb failed: ' + (err && err.message || err));
+        self.detailStatus = friendlyError(err);
+        self.renderFileDetails();
+    });
 };
 
 LocalSendUIController.prototype.onSendDetailFile = function () {
@@ -1048,6 +1112,12 @@ LocalSendUIController.prototype.renderMain = function () {
             ui.cells('BTN_TOGGLE_RCV', 0, { Text1stRow: 'Start Receiving', Text2ndRow: 'Service unavailable' });
             ui.visible('BTN_OPEN_INCOMING', false);
             ui.visible('BTN_CANCEL_RCV', false);
+        } else if (this.isDaemonIncompatible()) {
+            ui.text('RCV_STATUS', 'Service update required');
+            ui.text('RCV_HINT', 'Update MGU LocalSend Service in MGU Store to receive files.');
+            ui.cells('BTN_TOGGLE_RCV', 0, { Text1stRow: 'Start Receiving', Text2ndRow: 'Update required in MGU Store' });
+            ui.visible('BTN_OPEN_INCOMING', false);
+            ui.visible('BTN_CANCEL_RCV', false);
         } else {
             var alias = st.alias || 'My BMW';
             var timerStr = formatTimerLabel(this.getAutoOffSec());
@@ -1055,7 +1125,8 @@ LocalSendUIController.prototype.renderMain = function () {
             var isDraining = !!(st.draining && st.receiveOwner === 'self');
 
             if (isReceiving) {
-                var cd = st.remainingSec > 0 ? ' (' + formatCountdown(st.remainingSec) + ' left)' : '';
+                var remSec = this.getRemainingReceiveSec();
+                var cd = remSec > 0 ? ' (' + formatCountdown(remSec) + ' left)' : '';
                 ui.text('RCV_STATUS', 'Discoverable' + cd + '  -  Car name: ' + alias);
                 if (incomingTr) {
                     ui.text('RCV_HINT', 'Receiving ' + (incomingTr.currentFile || 'file') + ' from ' +
@@ -1180,7 +1251,9 @@ LocalSendUIController.prototype.renderMain = function () {
         if (peers.length === 0) {
             ui.text('SND_PEER_EMPTY', !this.connected
                 ? 'LocalSend Service is unavailable.'
-                : 'No nearby devices found. Open LocalSend on your phone or laptop on car Wi-Fi.');
+                : (this.isDaemonIncompatible()
+                    ? 'Update MGU LocalSend Service in MGU Store to send files.'
+                    : 'No nearby devices found. Open LocalSend on your phone or laptop on car Wi-Fi.'));
         }
 
         for (var i = 0; i < PEER_SLOTS; i++) {
@@ -1493,12 +1566,13 @@ LocalSendUIController.prototype.renderAbout = function () {
         '- LocalSend Protocol Specification (localsend/protocol) - Apache-2.0 License',
         '',
         'Source Code:',
-        'github.com/chyiz/mgu-localsend (GPL-3.0)'
+        'github.com/chyiz/mgu-localsend (MIT License)'
     ];
     return ui.text('ABT_BODY', lines.join('\n'));
 };
 
 module.exports = {
+    MIN_DAEMON_VERSION: MIN_DAEMON_VERSION,
     LocalSendUIController: LocalSendUIController,
     formatBytes: formatBytes,
     formatCountdown: formatCountdown,

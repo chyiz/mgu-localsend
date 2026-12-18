@@ -57,34 +57,62 @@ function uniqueDestPath(dir, fileName) {
     return path.join(dir, base + '_' + Date.now() + ext);
 }
 
-function copyFileAtomicSync(srcPath, dstPath) {
+function copyFileAtomicAsync(srcPath, dstPath, opts) {
+    opts = opts || {};
     var partPath = dstPath + '.part.' + process.pid;
-    var srcFd = -1;
-    var dstFd = -1;
-    try {
-        srcFd = fs.openSync(srcPath, 'r');
-        dstFd = fs.openSync(partPath, 'w', 420); // 0o644 for FAT/exFAT USB compatibility
-        var buf = Buffer.alloc(65536);
-        while (true) {
-            var bytesRead = fs.readSync(srcFd, buf, 0, buf.length, null);
-            if (!bytesRead) break;
-            var offset = 0;
-            while (offset < bytesRead) {
-                offset += fs.writeSync(dstFd, buf, offset, bytesRead - offset);
+    var bufSize = 256 * 1024;
+    return new Promise(function (resolve, reject) {
+        var srcFd = -1;
+        var dstFd = -1;
+        var total = 0;
+        var done = 0;
+        var buf = Buffer.alloc(bufSize);
+
+        function cleanup(removePart) {
+            if (dstFd >= 0) { try { fs.closeSync(dstFd); } catch (e) {} dstFd = -1; }
+            if (srcFd >= 0) { try { fs.closeSync(srcFd); } catch (e) {} srcFd = -1; }
+            if (removePart) { try { fs.unlinkSync(partPath); } catch (e) {} }
+        }
+
+        try {
+            var st = fs.statSync(srcPath);
+            total = st.size;
+            srcFd = fs.openSync(srcPath, 'r');
+            dstFd = fs.openSync(partPath, 'w', 420); // 0o644 for FAT/exFAT USB compatibility
+        } catch (err) {
+            cleanup(true);
+            reject(err);
+            return;
+        }
+
+        function pump() {
+            try {
+                var bytesRead = fs.readSync(srcFd, buf, 0, buf.length, null);
+                if (!bytesRead) {
+                    fs.fsyncSync(dstFd);
+                    cleanup(false);
+                    fs.renameSync(partPath, dstPath);
+                    if (typeof opts.onProgress === 'function') opts.onProgress(100);
+                    resolve();
+                    return;
+                }
+                var offset = 0;
+                while (offset < bytesRead) {
+                    offset += fs.writeSync(dstFd, buf, offset, bytesRead - offset);
+                }
+                done += bytesRead;
+                if (typeof opts.onProgress === 'function' && total > 0) {
+                    opts.onProgress(Math.min(99, Math.round((done * 100) / total)));
+                }
+                setImmediate(pump);
+            } catch (err) {
+                cleanup(true);
+                reject(err);
             }
         }
-        fs.fsyncSync(dstFd);
-        fs.closeSync(dstFd);
-        dstFd = -1;
-        fs.closeSync(srcFd);
-        srcFd = -1;
-        fs.renameSync(partPath, dstPath);
-    } catch (err) {
-        if (dstFd >= 0) { try { fs.closeSync(dstFd); } catch (e) {} }
-        if (srcFd >= 0) { try { fs.closeSync(srcFd); } catch (e) {} }
-        try { fs.unlinkSync(partPath); } catch (e) {}
-        throw err;
-    }
+
+        setImmediate(pump);
+    });
 }
 
 function LocalFileStore(opts) {
@@ -285,44 +313,53 @@ LocalFileStore.prototype.browseUsb = function (driveName, relPath) {
     return out;
 };
 
-LocalFileStore.prototype.copyReceivedToUsb = function (fileName, driveName) {
+LocalFileStore.prototype.copyReceivedToUsb = function (fileName, driveName, opts) {
     if (!isSafeSingleName(fileName)) {
-        throw new Error('File could not be read.');
+        return Promise.reject(new Error('File could not be read.'));
     }
     if (!isSafeSingleName(driveName)) {
-        throw new Error('Insert a USB drive first to copy this file.');
+        return Promise.reject(new Error('Insert a USB drive first to copy this file.'));
     }
     var srcPath = path.join(this.receivedDir, fileName);
     if (!fs.existsSync(srcPath)) {
-        throw new Error('This file is no longer available.');
+        return Promise.reject(new Error('This file is no longer available.'));
     }
     var driveRoot;
     try {
         driveRoot = fs.realpathSync(path.join(this.usbRoot, driveName));
     } catch (e) {
-        throw new Error('Insert a USB drive first to copy this file.');
+        return Promise.reject(new Error('Insert a USB drive first to copy this file.'));
     }
     var exportDir = path.join(driveRoot, 'LocalSend');
+    var destPath;
     try {
         mkdirpSync(exportDir);
-        var destPath = uniqueDestPath(exportDir, fileName);
-        copyFileAtomicSync(srcPath, destPath);
+        destPath = uniqueDestPath(exportDir, fileName);
+    } catch (err) {
+        return Promise.reject(translateUsbError(err));
+    }
+    return copyFileAtomicAsync(srcPath, destPath, opts).then(function () {
+        var finalName = path.basename(destPath);
         return {
             destPath: destPath,
-            fileName: path.basename(destPath),
-            displayPath: driveName + '/LocalSend/' + path.basename(destPath)
+            fileName: finalName,
+            displayPath: driveName + '/LocalSend/' + finalName
         };
-    } catch (err) {
-        var code = err && err.code;
-        if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') {
-            throw new Error('The USB drive is read-only or write-protected.');
-        }
-        if (code === 'ENOSPC') {
-            throw new Error('Not enough free space on the USB drive.');
-        }
-        throw new Error('Could not copy file to USB drive.');
-    }
+    }).catch(function (err) {
+        throw translateUsbError(err);
+    });
 };
+
+function translateUsbError(err) {
+    var code = err && err.code;
+    if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') {
+        return new Error('The USB drive is read-only or write-protected.');
+    }
+    if (code === 'ENOSPC') {
+        return new Error('Not enough free space on the USB drive.');
+    }
+    return new Error('Could not copy file to USB drive.');
+}
 
 module.exports = {
     LocalFileStore: LocalFileStore,

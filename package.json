@@ -2,7 +2,7 @@
   "name": "mgu-localsend",
   "version": "0.2.4",
   "private": true,
-  "license": "GPL-3.0-only",
+  "license": "MIT",
   "scripts": {
     "build:daemon": "make -C daemon target",
     "build:tool": "node scripts/pack_tool.js",

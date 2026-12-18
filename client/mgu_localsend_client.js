@@ -1,9 +1,12 @@
 'use strict';
 /**
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 chyiz
+ *
  * mgu_localsend_client.js - Zero-dependency Node 8.16.2 client for mgu-localsend.
  *
- * Embed this single file in any BMW MGU OAP app to optionally integrate LocalSend
- * wireless file sharing without requiring mgu-localsend as a hard dependency.
+ * Embed this single file in any BMW MGU OAP app (open-source or proprietary) to
+ * integrate LocalSend wireless file sharing over car Wi-Fi.
  *
  * Strict ES2017 / Node 8 compatible: no optional chaining, no ??, no object spread.
  */
@@ -17,6 +20,34 @@ var RECONNECT_MS = 3000;
 
 function makeRid(seq) {
     return 'r' + seq + '_' + Date.now().toString(36);
+}
+
+function parseSemver(v) {
+    var m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(v || '').trim());
+    if (!m) return null;
+    return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)];
+}
+
+/**
+ * Compares two X.Y.Z semver strings. Returns -1, 0, or 1.
+ * Returns -1 if either input is not a valid semver string.
+ */
+function compareSemver(a, b) {
+    var pa = parseSemver(a);
+    var pb = parseSemver(b);
+    if (!pa || !pb) return -1;
+    for (var i = 0; i < 3; i++) {
+        if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+/**
+ * Returns true when version >= minVersion (or when minVersion is empty).
+ */
+function meetsMinVersion(version, minVersion) {
+    if (!minVersion) return true;
+    return compareSemver(version, minVersion) >= 0;
 }
 
 /**
@@ -313,8 +344,8 @@ class LocalSendClient extends EventEmitter {
 }
 
 /**
- * One-shot helper for optional-dependency apps: opens a transient connection,
- * runs a single request, and closes immediately so mgu-localsend can idle-exit.
+ * One-shot helper for apps: opens a transient connection, runs a single request,
+ * and closes immediately so mgu-localsend can idle-exit.
  */
 function oneShot(op, params, opts) {
     opts = opts || {};
@@ -355,24 +386,47 @@ function oneShot(op, params, opts) {
 }
 
 /**
- * Checks whether the optional mgu-localsend service is installed and responsive.
- * Never throws; resolves to boolean.
+ * Probes mgu-localsend availability and checks its reported version against opts.minVersion.
+ * Never throws; resolves to { available: boolean, version: string, compatible: boolean }.
  */
-function isAvailable(opts) {
+function probeService(opts) {
     opts = opts || {};
+    var minVersion = opts.minVersion || '';
     var sockPath = opts.socketPath || DEFAULT_SOCK;
     if (!opts.connectFn) {
         try {
             if (!fs.existsSync(sockPath)) {
-                return Promise.resolve(false);
+                return Promise.resolve({ available: false, version: '', compatible: false });
             }
         } catch (e) {
-            return Promise.resolve(false);
+            return Promise.resolve({ available: false, version: '', compatible: false });
         }
     }
     return oneShot('ping', {}, Object.assign({}, opts, { timeoutMs: opts.timeoutMs || 1500 }))
-        .then(function (resp) { return !!(resp && resp.ok); })
-        .catch(function () { return false; });
+        .then(function (resp) {
+            if (!resp || !resp.ok) {
+                return { available: false, version: '', compatible: false };
+            }
+            var ver = String(resp.version || (resp.state && resp.state.version) || '');
+            return {
+                available: true,
+                version: ver,
+                compatible: meetsMinVersion(ver, minVersion)
+            };
+        })
+        .catch(function () {
+            return { available: false, version: '', compatible: false };
+        });
+}
+
+/**
+ * Checks whether mgu-localsend is installed, responsive, and satisfies optional opts.minVersion.
+ * Never throws; resolves to boolean.
+ */
+function isAvailable(opts) {
+    return probeService(opts).then(function (info) {
+        return !!(info.available && info.compatible);
+    });
 }
 
 function quickSend(filePath, meta, opts) {
@@ -404,7 +458,10 @@ function quickSendMultiple(files, meta, opts) {
 module.exports = {
     DEFAULT_SOCK: DEFAULT_SOCK,
     LocalSendClient: LocalSendClient,
+    compareSemver: compareSemver,
+    meetsMinVersion: meetsMinVersion,
     oneShot: oneShot,
+    probeService: probeService,
     isAvailable: isAvailable,
     quickSend: quickSend,
     quickSendMultiple: quickSendMultiple

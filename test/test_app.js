@@ -88,7 +88,7 @@ class MockClient extends EventEmitter {
         this.calls = [];
         this.debugCalls = 0;
         this.state = {
-            version: '0.2.3',
+            version: '0.2.4',
             protocolVersion: '2.2',
             alias: 'Happy Apple',
             fingerprint: 'AABBCC',
@@ -313,8 +313,12 @@ async function run() {
         assert.strictEqual(lastCall[0], 'startReceive');
         assert.deepStrictEqual(lastCall[1], { durationSec: 300, destSubdir: 'received', appName: 'LocalSend' });
         assert.strictEqual(ui.rows.BTN_TOGGLE_RCV.Text1stRow, 'Stop Receiving');
-        assert.ok(/Discoverable/.test(ui.texts.RCV_STATUS));
-        ok('Receive starts Offline and toggles Start Receiving via startReceive(received, LocalSend)');
+        assert.ok(/Discoverable \(5:00 left\)/.test(ui.texts.RCV_STATUS));
+        // Countdown ticks down locally on 1-second renders without waiting for daemon pushes
+        ctrl.receiveExpiresAtMs -= 5000;
+        ctrl.render();
+        assert.ok(/Discoverable \(4:55 left\)/.test(ui.texts.RCV_STATUS));
+        ok('Receive starts Offline, toggles Start Receiving, and ticks countdown locally every second');
 
         // 3. Incoming transfer opens INCOMING_POPUP -> Accept -> direct delivery into data/received + STATUS_POPUP
         client.pushState({
@@ -523,8 +527,20 @@ async function run() {
         assert.ok(/Version 0\.2\.3/.test(ui.texts.ABT_BODY));
         assert.ok(/LocalSend Protocol: v2\.2/.test(ui.texts.ABT_BODY));
         assert.ok(/localgo/.test(ui.texts.ABT_BODY));
+        assert.ok(/MIT License/.test(ui.texts.ABT_BODY));
         await ui.close('ABOUT');
         ok('Settings, local Auto-Off Timer, Session Diagnostics (2-tap reset), and About work');
+
+        // 7b. Older incompatible daemon version prompts update and refuses incompatible RPCs
+        var callsBeforeOld = client.calls.length;
+        await ui.click('TB_RECEIVE');
+        client.pushState({ version: '0.2.2', receiving: false, receiveOwner: 'none' });
+        assert.strictEqual(ui.texts.RCV_STATUS, 'Service update required');
+        assert.ok(/Update MGU LocalSend Service/.test(ui.texts.RCV_HINT));
+        await ui.click('BTN_TOGGLE_RCV');
+        assert.strictEqual(client.calls.length, callsBeforeOld, 'must not call startReceive against older daemon');
+        client.pushState({ version: '0.2.4' });
+        ok('incompatible lower daemon version is rejected cleanly with update prompt');
 
         // 8. End-User-First UI Copy Audit across all normal operational screens (excluding ABOUT credits & DIAGNOSTICS debug screen)
         var diagKeys = { DIAG_HDR: 1, DIAG_SUMMARY: 1, DIAG_CLIENTS: 1, DIAG_NOTICE: 1, BTN_DIAG_REFRESH: 1, BTN_DIAG_RESET: 1 };
