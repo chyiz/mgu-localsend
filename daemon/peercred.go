@@ -169,24 +169,45 @@ func (r *PeerResolver) ValidateReadableFile(peer PeerIdentity, requestedPath str
 	return "", nil, fmt.Errorf("permission denied: file outside app sandbox")
 }
 
-// ValidateClaimDest validates a relative destination path inside the caller's own OAP data dir.
-func (r *PeerResolver) ValidateClaimDest(peer PeerIdentity, destRelPath string) (string, error) {
+// ValidateReceiveDir validates a relative destination subdirectory inside the caller's own OAP data dir.
+// Defaults destSubdir to "received" when empty. Rejects traversal or symlink escapes out of appData.
+func (r *PeerResolver) ValidateReceiveDir(peer PeerIdentity, destSubdir string) (string, string, error) {
 	if peer.UID < 0 {
-		return "", fmt.Errorf("unknown peer uid")
+		return "", "", fmt.Errorf("unknown peer uid")
 	}
-	cleanRel := filepath.Clean(strings.TrimLeft(strings.TrimSpace(destRelPath), "/"))
-	if cleanRel == "." || cleanRel == "" || strings.HasPrefix(cleanRel, "..") || filepath.IsAbs(cleanRel) {
-		return "", fmt.Errorf("invalid destination path")
+	sub := strings.TrimSpace(destSubdir)
+	if sub == "" {
+		sub = "received"
+	}
+	if filepath.IsAbs(sub) {
+		return "", "", fmt.Errorf("invalid destination subdirectory")
+	}
+	cleanSub := filepath.Clean(sub)
+	if cleanSub == "." || cleanSub == "" || cleanSub == ".." || strings.HasPrefix(cleanSub, ".."+string(os.PathSeparator)) {
+		return "", "", fmt.Errorf("invalid destination subdirectory")
 	}
 	appData := r.AppDataDir(peer.UID)
 	if realAppData, err := filepath.EvalSymlinks(appData); err == nil {
 		appData = realAppData
 	}
-	target := filepath.Join(appData, cleanRel)
+	target := filepath.Join(appData, cleanSub)
 	if !pathWithinDir(target, appData) {
-		return "", fmt.Errorf("destination escapes app data directory")
+		return "", "", fmt.Errorf("destination escapes app data directory")
 	}
-	return target, nil
+	// Walk existing path prefixes to ensure no symlink inside appData points outside appData.
+	cur := target
+	for cur != appData && len(cur) > len(appData) {
+		if info, err := os.Lstat(cur); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", "", fmt.Errorf("destination must not traverse symlinks")
+			}
+			if realCur, rerr := filepath.EvalSymlinks(cur); rerr == nil && !pathWithinDir(realCur, appData) {
+				return "", "", fmt.Errorf("destination escapes app data directory")
+			}
+		}
+		cur = filepath.Dir(cur)
+	}
+	return target, filepath.ToSlash(cleanSub), nil
 }
 
 func pathWithinDir(candidate, dir string) bool {

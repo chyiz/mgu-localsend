@@ -52,12 +52,13 @@ type Discovery struct {
 	onPeerChange func()
 	dialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
 
-	multicast *lgdisc.MulticastDiscovery
-	httpDisc  *lgdisc.HTTPDiscovery
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	running   bool
-	peers     map[string]PeerInfo
+	multicast   *lgdisc.MulticastDiscovery
+	httpDisc    *lgdisc.HTTPDiscovery
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	running     bool
+	deviceModel string
+	peers       map[string]PeerInfo
 }
 
 // NewDiscovery creates a discovery controller (starts stopped until Start() is called).
@@ -72,6 +73,7 @@ func NewDiscovery(iface string, port int, identity *Identity, settings *Settings
 		settings:     settings,
 		arpFile:      "/proc/net/arp",
 		onPeerChange: onPeerChange,
+		deviceModel:  "BMW iDrive",
 		peers:        map[string]PeerInfo{},
 	}
 }
@@ -83,9 +85,42 @@ func (d *Discovery) SetDialContext(fn func(ctx context.Context, network, addr st
 	d.mu.Unlock()
 }
 
+// SetDeviceModel updates the advertised LocalSend deviceModel (e.g. "BMW · Cluster Metrics"
+// while an app holds the active receive lease, or "BMW iDrive" otherwise).
+func (d *Discovery) SetDeviceModel(model string) {
+	clean := strings.TrimSpace(model)
+	if clean == "" {
+		clean = "BMW iDrive"
+	}
+	d.mu.Lock()
+	changed := d.deviceModel != clean
+	d.deviceModel = clean
+	running := d.running
+	d.mu.Unlock()
+	if changed && running {
+		go d.TriggerRefresh()
+	}
+}
+
+func (d *Discovery) currentDeviceModel() string {
+	d.mu.RLock()
+	m := d.deviceModel
+	d.mu.RUnlock()
+	if m == "" {
+		return "BMW iDrive"
+	}
+	return m
+}
+
 func (d *Discovery) buildMulticastDto(announce bool) lgmodel.MulticastDto {
+	return d.buildMulticastDtoWithModel(announce, d.currentDeviceModel())
+}
+
+func (d *Discovery) buildMulticastDtoWithModel(announce bool, modelName string) lgmodel.MulticastDto {
 	cfg := d.settings.Snapshot()
-	modelName := "BMW iDrive"
+	if modelName == "" {
+		modelName = "BMW iDrive"
+	}
 	return lgmodel.MulticastDto{
 		Alias:       cfg.Alias,
 		Version:     LocalSendProtocolVer,
@@ -100,8 +135,14 @@ func (d *Discovery) buildMulticastDto(announce bool) lgmodel.MulticastDto {
 }
 
 func (d *Discovery) buildRegisterDto() lgmodel.RegisterDto {
+	return d.buildRegisterDtoWithModel(d.currentDeviceModel())
+}
+
+func (d *Discovery) buildRegisterDtoWithModel(modelName string) lgmodel.RegisterDto {
 	cfg := d.settings.Snapshot()
-	modelName := "BMW iDrive"
+	if modelName == "" {
+		modelName = "BMW iDrive"
+	}
 	return lgmodel.RegisterDto{
 		Alias:       cfg.Alias,
 		Version:     LocalSendProtocolVer,
@@ -137,7 +178,7 @@ func (d *Discovery) Start(localIP net.IP) error {
 		RequestTimeout: 2500 * time.Millisecond,
 		DialContext:    d.dialContext,
 	}
-	httpDisc := lgdisc.NewHTTPDiscovery(httpCfg, d.buildRegisterDto(), nil, logger)
+	httpDisc := lgdisc.NewHTTPDiscovery(httpCfg, d.buildRegisterDtoWithModel(d.deviceModel), nil, logger)
 	d.httpDisc = httpDisc
 
 	mcCfg := lgdisc.DefaultMulticastConfig()
@@ -146,7 +187,7 @@ func (d *Discovery) Start(localIP net.IP) error {
 	if d.iface != "" && net.ParseIP(d.iface) == nil {
 		mcCfg.InterfaceName = d.iface
 	}
-	mc := lgdisc.NewMulticastDiscovery(mcCfg, d.buildMulticastDto(false), logger)
+	mc := lgdisc.NewMulticastDiscovery(mcCfg, d.buildMulticastDtoWithModel(false, d.deviceModel), logger)
 	mc.SetHTTPDiscoverer(httpDisc)
 	mc.AddDeviceHandler(func(dev *lgmodel.Device) {
 		d.RecordDevice(dev)
@@ -316,7 +357,6 @@ func (d *Discovery) RecordDevice(dev *lgmodel.Device) (PeerInfo, bool) {
 		DeviceType:  strings.TrimSpace(string(dev.DeviceType)),
 		Fingerprint: fp,
 		Download:    dev.Download,
-		Trusted:     d.settings.IsTrusted(fp),
 		LastSeen:    time.Now().UnixMilli(),
 	}
 
@@ -327,7 +367,7 @@ func (d *Discovery) RecordDevice(dev *lgmodel.Device) (PeerInfo, bool) {
 	}
 	prev, existed := d.peers[id]
 	d.peers[id] = peer
-	changed := !existed || prev.Alias != peer.Alias || prev.IP != peer.IP || prev.Port != peer.Port || prev.Protocol != peer.Protocol || prev.Trusted != peer.Trusted
+	changed := !existed || prev.Alias != peer.Alias || prev.IP != peer.IP || prev.Port != peer.Port || prev.Protocol != peer.Protocol || prev.DeviceModel != peer.DeviceModel
 	d.mu.Unlock()
 
 	if changed && d.onPeerChange != nil {
@@ -336,14 +376,22 @@ func (d *Discovery) RecordDevice(dev *lgmodel.Device) (PeerInfo, bool) {
 	return peer, true
 }
 
-// Peers returns currently known peers sorted by alias.
+// Peers returns currently known peers sorted by alias (without per-app trust flags).
 func (d *Discovery) Peers() []PeerInfo {
+	return d.PeersForApp("")
+}
+
+// PeersForApp returns currently known peers sorted by alias, projecting Trusted strictly for appID.
+func (d *Discovery) PeersForApp(appID string) []PeerInfo {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
 	out := make([]PeerInfo, 0, len(d.peers))
 	for _, p := range d.peers {
-		p.Trusted = d.settings.IsTrusted(p.Fingerprint)
 		out = append(out, p)
+	}
+	d.mu.RUnlock()
+
+	for i := range out {
+		out[i].Trusted = appID != "" && d.settings.IsTrustedForApp(appID, out[i].Fingerprint)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return strings.ToLower(out[i].Alias) < strings.ToLower(out[j].Alias)
@@ -354,11 +402,8 @@ func (d *Discovery) Peers() []PeerInfo {
 // GetPeer retrieves one peer by ID (fingerprint or ip:port).
 func (d *Discovery) GetPeer(id string) (PeerInfo, bool) {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
 	p, ok := d.peers[id]
-	if ok {
-		p.Trusted = d.settings.IsTrusted(p.Fingerprint)
-	}
+	d.mu.RUnlock()
 	return p, ok
 }
 

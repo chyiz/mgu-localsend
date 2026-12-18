@@ -42,7 +42,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("load identity: %v", err)
 	}
-	storage, err := NewStorage(*dataDir, *usbRoot, settings)
+	storage, err := NewStorage(*dataDir, settings)
 	if err != nil {
 		log.Fatalf("init storage: %v", err)
 	}

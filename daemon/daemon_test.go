@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -32,7 +33,6 @@ func TestIdentityAndRandomAlias(t *testing.T) {
 	if len(id1.Fingerprint) != 64 || id1.Fingerprint != strings.ToUpper(id1.Fingerprint) {
 		t.Fatalf("unexpected fingerprint: %q", id1.Fingerprint)
 	}
-	// Reloading from disk must preserve exact same fingerprint.
 	id2, err := LoadOrCreateIdentity(dir)
 	if err != nil {
 		t.Fatalf("reload identity: %v", err)
@@ -47,47 +47,65 @@ func TestIdentityAndRandomAlias(t *testing.T) {
 	}
 }
 
-func TestSettingsStoreAndRegenerateAlias(t *testing.T) {
+func TestSettingsStorePerAppTrustAndGlobalAlias(t *testing.T) {
 	dir := t.TempDir()
 	s, err := LoadSettingsStore(dir)
 	if err != nil {
 		t.Fatalf("LoadSettingsStore: %v", err)
 	}
 	snap := s.Snapshot()
-	if snap.AutoOffSec != 300 || snap.AutoAcceptTrusted {
-		t.Fatalf("unexpected defaults: %+v", snap)
+	if snap.MinFreeBytes != DefaultMinFreeBytes {
+		t.Fatalf("unexpected MinFreeBytes: %+v", snap)
 	}
 	if len(strings.Fields(snap.Alias)) != 2 {
 		t.Fatalf("expected random alias on init, got %q", snap.Alias)
 	}
 
-	next, err := s.RegenerateAlias()
-	if err != nil {
-		t.Fatalf("RegenerateAlias: %v", err)
-	}
-	if next.Alias == snap.Alias {
-		t.Fatalf("expected regenerated alias to differ from %q", snap.Alias)
+	nextAlias, err := s.RegenerateAlias()
+	if err != nil || nextAlias == snap.Alias {
+		t.Fatalf("RegenerateAlias: got %q (prev %q), err=%v", nextAlias, snap.Alias, err)
 	}
 
-	badSec := 999
-	if _, err := s.Update(nil, &badSec, nil); err == nil {
-		t.Fatalf("expected error for invalid autoOffSec")
+	customAlias, err := s.SetAlias("  BMW M340i  ")
+	if err != nil || customAlias != "BMW M340i" {
+		t.Fatalf("SetAlias: got %q err=%v", customAlias, err)
 	}
 
-	goodSec := 600
-	autoAccept := true
-	updated, err := s.Update(nil, &goodSec, &autoAccept)
-	if err != nil || updated.AutoOffSec != 600 || !updated.AutoAcceptTrusted {
-		t.Fatalf("unexpected update result: %+v err=%v", updated, err)
+	fp := strings.Repeat("AB", 32)
+	if err := s.TrustDeviceForApp("localsend", fp, "My iPhone", "iPhone"); err != nil {
+		t.Fatalf("TrustDeviceForApp: %v", err)
+	}
+	if err := s.SetAppAutoAccept("localsend", true); err != nil {
+		t.Fatalf("SetAppAutoAccept: %v", err)
 	}
 
-	// Reload verifies persistence.
+	// Trust and auto-accept MUST be isolated per AppID.
+	if !s.IsTrustedForApp("localsend", fp) {
+		t.Fatalf("expected fp trusted for localsend")
+	}
+	if s.IsTrustedForApp("cluster_metrics", fp) {
+		t.Fatalf("expected fp NOT trusted for cluster_metrics")
+	}
+	lsAuto, lsTrusted := s.AppSnapshot("localsend")
+	cmAuto, cmTrusted := s.AppSnapshot("cluster_metrics")
+	if !lsAuto || len(lsTrusted) != 1 || cmAuto || len(cmTrusted) != 0 {
+		t.Fatalf("unexpected per-app snapshots: ls=(%v,%d) cm=(%v,%d)", lsAuto, len(lsTrusted), cmAuto, len(cmTrusted))
+	}
+
+	// Reload verifies persistence of both global alias and per-app trust scopes.
 	s2, err := LoadSettingsStore(dir)
 	if err != nil {
 		t.Fatalf("reload settings: %v", err)
 	}
-	if s2.Snapshot().Alias != next.Alias || s2.Snapshot().AutoOffSec != 600 || !s2.Snapshot().AutoAcceptTrusted {
-		t.Fatalf("settings not persisted: %+v", s2.Snapshot())
+	if s2.Snapshot().Alias != "BMW M340i" || !s2.IsTrustedForApp("localsend", fp) || s2.IsTrustedForApp("cluster_metrics", fp) {
+		t.Fatalf("settings not persisted cleanly: %+v", s2.Snapshot())
+	}
+
+	if err := s2.ForgetDeviceForApp("localsend", fp); err != nil {
+		t.Fatalf("ForgetDeviceForApp: %v", err)
+	}
+	if s2.IsTrustedForApp("localsend", fp) {
+		t.Fatalf("expected forgotten device to be untrusted")
 	}
 }
 
@@ -141,8 +159,6 @@ func TestNFTFirewallEnableEnsureDisable(t *testing.T) {
 	if len(inserted) != 5 {
 		t.Fatalf("expected 5 nft rules inserted, got %d: %v", len(inserted), inserted)
 	}
-
-	// Ensure while all 5 rules exist should NOT re-insert.
 	if err := fw.Ensure(); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
@@ -150,7 +166,6 @@ func TestNFTFirewallEnableEnsureDisable(t *testing.T) {
 		t.Fatalf("Ensure unexpectedly re-inserted rules: %d", len(inserted))
 	}
 
-	// Simulate firewalldz reload wiping chains -> Ensure restores all 5 rules.
 	inChain = ""
 	outChain = ""
 	if err := fw.Ensure(); err != nil {
@@ -160,7 +175,6 @@ func TestNFTFirewallEnableEnsureDisable(t *testing.T) {
 		t.Fatalf("expected Ensure to re-insert 5 rules after reload, got total %d", len(inserted))
 	}
 
-	// Disable must delete tagged rules.
 	if err := fw.Disable(); err != nil {
 		t.Fatalf("Disable: %v", err)
 	}
@@ -188,16 +202,22 @@ func TestPeerSandboxValidation(t *testing.T) {
 
 	appAData := filepath.Join(oapRoot, "oap_12301", "data")
 	appBData := filepath.Join(oapRoot, "oap_12302", "data")
+	usbDrive := filepath.Join(usbRoot, "BMW_USB")
 	_ = os.MkdirAll(appAData, 0o755)
 	_ = os.MkdirAll(appBData, 0o755)
+	_ = os.MkdirAll(usbDrive, 0o755)
 
 	fileA := filepath.Join(appAData, "capture.jsonl")
 	fileB := filepath.Join(appBData, "secret.json")
+	usbFile := filepath.Join(usbDrive, "route.gpx")
 	_ = os.WriteFile(fileA, []byte("{}\n"), 0o644)
 	_ = os.WriteFile(fileB, []byte("secret"), 0o644)
+	_ = os.WriteFile(usbFile, []byte("<gpx/>"), 0o644)
 
 	escapeLink := filepath.Join(appAData, "escape.json")
 	_ = os.Symlink(fileB, escapeLink)
+	escapeDirLink := filepath.Join(appAData, "linked_dir")
+	_ = os.Symlink(appBData, escapeDirLink)
 
 	resolver := &PeerResolver{OAPRoot: oapRoot, MainAppUID: 12201, USBRoot: usbRoot}
 	peerA := PeerIdentity{UID: 12301, GID: 12301, AppID: "hybrid_capture"}
@@ -205,66 +225,88 @@ func TestPeerSandboxValidation(t *testing.T) {
 	if _, _, err := resolver.ValidateReadableFile(peerA, fileA, false); err != nil {
 		t.Fatalf("expected own data file allowed, got: %v", err)
 	}
-	if _, _, err := resolver.ValidateReadableFile(peerA, fileB, false); err == nil {
+	if _, _, err := resolver.ValidateReadableFile(peerA, usbFile, true); err != nil {
+		t.Fatalf("expected USB file allowed when allowUSB=true, got: %v", err)
+	}
+	if _, _, err := resolver.ValidateReadableFile(peerA, usbFile, false); err == nil {
+		t.Fatalf("expected USB file rejected when allowUSB=false")
+	}
+	if _, _, err := resolver.ValidateReadableFile(peerA, fileB, true); err == nil {
 		t.Fatalf("expected other app's file to be rejected")
 	}
-	if _, _, err := resolver.ValidateReadableFile(peerA, escapeLink, false); err == nil {
+	if _, _, err := resolver.ValidateReadableFile(peerA, escapeLink, true); err == nil {
 		t.Fatalf("expected symlink escape to be rejected")
 	}
-	if _, err := resolver.ValidateClaimDest(peerA, "../../etc/evil"); err == nil {
-		t.Fatalf("expected path traversal claim dest to be rejected")
+
+	// ValidateReceiveDir tests
+	defDir, defSub, err := resolver.ValidateReceiveDir(peerA, "")
+	if err != nil || defSub != "received" || !strings.HasSuffix(defDir, filepath.Join("oap_12301", "data", "received")) {
+		t.Fatalf("expected default received subdir, got dir=%q sub=%q err=%v", defDir, defSub, err)
 	}
-	if dest, err := resolver.ValidateClaimDest(peerA, "imports/layout.json"); err != nil || !strings.HasSuffix(dest, filepath.Join("oap_12301", "data", "imports", "layout.json")) {
-		t.Fatalf("expected valid claim dest, got %q err=%v", dest, err)
+	nestedDir, nestedSub, err := resolver.ValidateReceiveDir(peerA, "imports/layouts")
+	if err != nil || nestedSub != "imports/layouts" || !strings.HasSuffix(nestedDir, filepath.Join("oap_12301", "data", "imports", "layouts")) {
+		t.Fatalf("expected valid nested receive dir, got dir=%q sub=%q err=%v", nestedDir, nestedSub, err)
+	}
+	for _, bad := range []string{"..", "../../etc", "/tmp/evil", "linked_dir", "linked_dir/sub"} {
+		if _, _, err := resolver.ValidateReceiveDir(peerA, bad); err == nil {
+			t.Fatalf("expected ValidateReceiveDir to reject %q", bad)
+		}
 	}
 }
 
-func TestStorageQuotaChecksumAndUSBExport(t *testing.T) {
+func TestDirectDeliveryDeduplicationAndDiskHeadroom(t *testing.T) {
 	dataDir := t.TempDir()
-	usbRoot := t.TempDir()
-	usbDrive := filepath.Join(usbRoot, "BMW_USB")
-	_ = os.MkdirAll(usbDrive, 0o755)
+	appDest := filepath.Join(t.TempDir(), "oap_12305", "data", "received")
 
-	settings, _ := LoadSettingsStore(dataDir)
+	settings, err := LoadSettingsStore(dataDir)
+	if err != nil {
+		t.Fatalf("LoadSettingsStore: %v", err)
+	}
 	settings.mu.Lock()
-	settings.cur.MaxSpoolBytes = 1024
 	settings.cur.MinFreeBytes = 0
 	settings.mu.Unlock()
 
-	st, err := NewStorage(dataDir, usbRoot, settings)
+	st, err := NewStorage(dataDir, settings)
 	if err != nil {
 		t.Fatalf("NewStorage: %v", err)
 	}
 
-	// Exceeding quota must fail cleanly.
-	if _, err := st.SaveInboxStream(bytes.NewReader(make([]byte, 2048)), "big.bin", "application/octet-stream", "", "Phone", "FP", 2048, nil); err == nil {
-		t.Fatalf("expected quota rejection")
+	owner := PeerIdentity{UID: 12305, GID: 12305, AppID: "localsend"}
+
+	stage1 := filepath.Join(st.IncomingTmpDir(), "tmp1")
+	_ = os.WriteFile(stage1, []byte("hello bmw"), 0o640)
+	d1, err := st.DeliverIncomingFile(stage1, appDest, "trip.txt", "text/plain", "Phone", "ab12", owner)
+	if err != nil {
+		t.Fatalf("DeliverIncomingFile #1: %v", err)
+	}
+	if _, err := os.Stat(stage1); !os.IsNotExist(err) {
+		t.Fatalf("expected staging file cleaned up")
+	}
+	if d1.FileName != "trip.txt" || d1.Size != 9 || d1.SenderFingerprint != "AB12" || len(d1.SHA256) != 64 {
+		t.Fatalf("unexpected DeliveredFile #1: %+v", d1)
 	}
 
-	// Bad SHA-256 must fail with ChecksumMismatchError and leave nothing saved.
-	_, err = st.SaveInboxStream(strings.NewReader("hello"), "note.txt", "text/plain", "0000000000000000000000000000000000000000000000000000000000000000", "Phone", "FP", 5, nil)
-	if err == nil {
-		t.Fatalf("expected checksum mismatch error")
+	stage2 := filepath.Join(st.IncomingTmpDir(), "tmp2")
+	_ = os.WriteFile(stage2, []byte("hello bmw 2"), 0o640)
+	d2, err := st.DeliverIncomingFile(stage2, appDest, "trip.txt", "", "Phone", "ab12", owner)
+	if err != nil {
+		t.Fatalf("DeliverIncomingFile #2: %v", err)
 	}
-	if len(st.List("inbox", "")) != 0 {
-		t.Fatalf("expected empty inbox after checksum error")
+	if d2.FileName != "trip (1).txt" || d1.Path == d2.Path {
+		t.Fatalf("expected deduplicated filename trip (1).txt, got %+v", d2)
 	}
 
-	// Valid save + export to USB twice (tests deduplication).
-	item, err := st.SaveInboxStream(strings.NewReader("hello bmw"), "trip.txt", "text/plain", "", "Phone", "FP", 9, nil)
-	if err != nil {
-		t.Fatalf("SaveInboxStream: %v", err)
+	// Enforce MinFreeBytes headroom check.
+	settings.mu.Lock()
+	settings.cur.MinFreeBytes = 1 << 60 // 1 EiB -> impossible free space
+	settings.mu.Unlock()
+	if err := st.CheckSpace(appDest, 1024); err == nil {
+		t.Fatalf("expected CheckSpace failure when MinFreeBytes exceeds free disk space")
 	}
-	p1, err := st.ExportInboxToUSB(item.ID, "BMW_USB")
-	if err != nil {
-		t.Fatalf("ExportInboxToUSB #1: %v", err)
-	}
-	p2, err := st.ExportInboxToUSB(item.ID, "BMW_USB")
-	if err != nil {
-		t.Fatalf("ExportInboxToUSB #2: %v", err)
-	}
-	if p1 == p2 || !strings.Contains(p2, "trip (1).txt") {
-		t.Fatalf("expected deduplicated USB filename, got p1=%q p2=%q", p1, p2)
+	stage3 := filepath.Join(st.IncomingTmpDir(), "tmp3")
+	_ = os.WriteFile(stage3, []byte("blocked"), 0o640)
+	if _, err := st.DeliverIncomingFile(stage3, appDest, "blocked.txt", "text/plain", "Phone", "ab12", owner); err == nil {
+		t.Fatalf("expected DeliverIncomingFile to fail when free space headroom is insufficient")
 	}
 }
 
@@ -293,13 +335,83 @@ func (f *spyFirewall) Disable() error {
 	return nil
 }
 
-func TestEndToEndTwoWayMTLSAndOnDemandBatteryLifecycle(t *testing.T) {
-	// Spin up TWO full Daemons on 127.0.0.1 (ephemeral ports) to test:
-	//  1. Zero firewall/network activity at start and during offline outbox enqueue
-	//  2. On-demand activation, mTLS file send & receive with Always Ask -> Accept
-	//  3. Trusted auto-accept on second transfer when enabled
-	//  4. Always Ask -> Decline returns 403
-	//  5. Immediate firewall teardown on stop_sharing + clean idle auto-exit
+func (f *spyFirewall) isActive() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.active
+}
+
+func TestDiscoveryOnlyRejectsInboundUploadsAndGlobalAliasWorksFromAnyApp(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	fwA := &spyFirewall{}
+	fwB := &spyFirewall{}
+	mn := newMemNet()
+
+	daemonA, cleanupA := startTestDaemon(t, dirA, fwA, mn, 54005, 5*time.Second, nil)
+	defer cleanupA()
+	daemonB, cleanupB := startTestDaemon(t, dirB, fwB, mn, 54006, 5*time.Second, nil)
+	defer cleanupB()
+
+	senderEvs := make(chan IPCResponse, 32)
+	connA := newTestRPCClientWithEvents(t, daemonA, PeerIdentity{UID: 12301, GID: 12301, PID: os.Getpid(), AppID: "dashcam_sender"}, senderEvs)
+	defer connA.Close()
+	connB := newTestRPCClientAs(t, daemonB, PeerIdentity{UID: 12302, GID: 12302, PID: os.Getpid(), AppID: "cluster_metrics"})
+	defer connB.Close()
+
+	// Non-localsend app CAN update global alias & random name.
+	newName := "Track Day M2"
+	aliasResp := connB.call(t, IPCRequest{Op: "set_alias", Alias: &newName})
+	if !aliasResp.OK || aliasResp.State.Alias != "Track Day M2" {
+		t.Fatalf("expected set_alias allowed from non-localsend app, got %+v", aliasResp)
+	}
+	randResp := connB.call(t, IPCRequest{Op: "new_random_name"})
+	if !randResp.OK || randResp.State.Alias == "Track Day M2" {
+		t.Fatalf("expected new_random_name allowed from non-localsend app, got %+v", randResp)
+	}
+
+	// Both start discovery ONLY (nobody holds a Receive Lease on B).
+	stA := connA.call(t, IPCRequest{Op: "start_discovery", DurationSec: 120})
+	stB := connB.call(t, IPCRequest{Op: "start_discovery", DurationSec: 120})
+	if !stA.OK || !stA.State.Discovering || stA.State.Receiving || !stB.OK || stB.State.Receiving {
+		t.Fatalf("start_discovery unexpected state: A=%+v B=%+v", stA, stB)
+	}
+
+	if err := daemonA.discovery.ProbePeer("https", "127.0.0.1", stB.State.Port); err != nil {
+		t.Fatalf("ProbePeer A->B: %v", err)
+	}
+	peersA := daemonA.discovery.Peers()
+	if len(peersA) != 1 || peersA[0].DeviceModel != "BMW iDrive" {
+		t.Fatalf("expected B advertised as 'BMW iDrive' in discovery-only mode, got %+v", peersA)
+	}
+
+	appAData := filepath.Join(dirA, "oap", "oap_12301", "data")
+	_ = os.MkdirAll(appAData, 0o755)
+	sample := filepath.Join(appAData, "clip.mp4")
+	_ = os.WriteFile(sample, []byte("video-bytes"), 0o644)
+
+	if r := connA.call(t, IPCRequest{Op: "send_file", PeerID: peersA[0].ID, Path: sample}); !r.OK {
+		t.Fatalf("send_file dispatch failed: %+v", r)
+	}
+
+	// B must auto-reject /prepare-upload with 403 since no Receive Lease is open!
+	doneEv := waitTransferDoneEvent(t, senderEvs)
+	if doneEv.OK || doneEv.Transfer == nil || doneEv.Transfer.State != "error" || !strings.Contains(doneEv.Transfer.Error, "Declined") {
+		t.Fatalf("expected discovery-only B to reject upload with Declined, got %+v (tr=%+v)", doneEv, doneEv.Transfer)
+	}
+	sb := connB.call(t, IPCRequest{Op: "state"})
+	if sb.State.PendingIncoming != nil {
+		t.Fatalf("discovery-only daemon must never create PendingIncoming prompt: %+v", sb.State.PendingIncoming)
+	}
+
+	connA.call(t, IPCRequest{Op: "stop_discovery"})
+	connB.call(t, IPCRequest{Op: "stop_discovery"})
+	if fwA.isActive() || fwB.isActive() {
+		t.Fatalf("expected firewalls disabled after stop_discovery")
+	}
+}
+
+func TestEndToEndDirectAppReceivePerAppAutoAcceptAndLifecycle(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
 	fwA := &spyFirewall{}
@@ -318,177 +430,357 @@ func TestEndToEndTwoWayMTLSAndOnDemandBatteryLifecycle(t *testing.T) {
 	daemonB, cleanupB := startTestDaemon(t, dirB, fwB, mn, 54002, 5*time.Second, nil)
 	defer cleanupB()
 
-	// Verify idle exit fires cleanly when no clients are connected and sharing is off.
 	select {
 	case <-idleExited:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("expected daemonA to trigger idle auto-exit with 0 clients")
 	}
 
-	// Re-start daemonA with longer idle exit for transfer testing.
 	cleanupA()
 	daemonA, cleanupA = startTestDaemon(t, dirA, fwA, mn, 54001, 5*time.Second, nil)
 	defer cleanupA()
 
-	// 1. Offline outbox enqueue MUST NOT touch firewall or open network ports.
-	samplePath := filepath.Join(dirA, "capture.jsonl")
+	if fwA.isActive() || fwB.isActive() {
+		t.Fatalf("firewalls must start off before any session lease")
+	}
+
+	appAData := filepath.Join(dirA, "oap", "oap_12301", "data")
+	_ = os.MkdirAll(appAData, 0o755)
+	samplePath := filepath.Join(appAData, "capture.jsonl")
 	sampleData := []byte("{\"ts\":1,\"ice\":false,\"speed\":62}\n")
 	_ = os.WriteFile(samplePath, sampleData, 0o644)
 
-	connA := newTestRPCClient(t, daemonA)
+	evsB := make(chan IPCResponse, 64)
+	connA := newTestRPCClientAs(t, daemonA, PeerIdentity{UID: 12301, GID: 12301, PID: os.Getpid(), AppID: "hybrid_capture"})
 	defer connA.Close()
-	connB := newTestRPCClient(t, daemonB)
+	connB := newTestRPCClientWithEvents(t, daemonB, PeerIdentity{UID: 12305, GID: 12305, PID: os.Getpid(), AppID: "localsend"}, evsB)
 	defer connB.Close()
 
-	enqResp := connA.call(t, IPCRequest{Op: "enqueue_outbox", Path: samplePath, Title: "Highway Run"})
-	if !enqResp.OK || enqResp.Item == nil {
-		t.Fatalf("enqueue_outbox failed: %+v", enqResp)
+	stA := connA.call(t, IPCRequest{Op: "start_discovery", DurationSec: 180})
+	stB := connB.call(t, IPCRequest{Op: "start_receive", DurationSec: 300, DestSubdir: "received", AppName: "LocalSend"})
+	if !stA.OK || !stA.State.Active || !stB.OK || !stB.State.Receiving || stB.State.ReceiveOwner != "self" {
+		t.Fatalf("session start failed: A=%+v B=%+v", stA, stB)
 	}
-	fwA.mu.Lock()
-	enCount := fwA.enableCount
-	fwA.mu.Unlock()
-	if enCount != 0 {
-		t.Fatalf("offline enqueue_outbox must not enable firewall (got %d enables)", enCount)
+	if !fwA.isActive() || !fwB.isActive() {
+		t.Fatalf("expected firewalls active during session")
 	}
 
-	// 2. Start on-demand sharing on both A and B.
-	stA := connA.call(t, IPCRequest{Op: "start_sharing", DurationSec: 180})
-	stB := connB.call(t, IPCRequest{Op: "start_sharing", DurationSec: 180})
-	if !stA.OK || !stA.State.Active || !stB.OK || !stB.State.Active {
-		t.Fatalf("start_sharing failed: A=%+v B=%+v", stA, stB)
-	}
-	if !fwA.active || !fwB.active {
-		t.Fatalf("expected firewalls active during sharing session")
-	}
-
-	// Register B in A's peer table via real HTTPS mTLS /api/localsend/v2/register.
 	if err := daemonA.discovery.ProbePeer("https", "127.0.0.1", stB.State.Port); err != nil {
 		t.Fatalf("mTLS /register A->B failed: %v", err)
 	}
 	peersA := daemonA.discovery.Peers()
-	if len(peersA) != 1 || peersA[0].Fingerprint != daemonB.identity.Fingerprint {
-		t.Fatalf("expected B in A's peer list, got %+v", peersA)
+	if len(peersA) != 1 || peersA[0].Fingerprint != daemonB.identity.Fingerprint || peersA[0].DeviceModel != "BMW · LocalSend" {
+		t.Fatalf("expected B with DeviceModel 'BMW · LocalSend', got %+v", peersA)
 	}
 
-	// 3. Send outbox file A -> B while B is in default "Always Ask" mode.
-	sendResp := connA.call(t, IPCRequest{Op: "send_outbox", PeerID: peersA[0].ID, FileID: enqResp.Item.ID})
-	if !sendResp.OK {
-		t.Fatalf("send_outbox failed: %+v", sendResp)
+	// 1. Send file A -> B while B is in default "Always Ask" mode.
+	drainEvents(evsB)
+	if r := connA.call(t, IPCRequest{Op: "send_file", PeerID: peersA[0].ID, Path: samplePath}); !r.OK {
+		t.Fatalf("send_file failed: %+v", r)
 	}
 
-	// Wait for pending incoming prompt to appear on B.
-	var pendingID string
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		sb := connB.call(t, IPCRequest{Op: "state"})
-		if sb.State != nil && sb.State.PendingIncoming != nil {
-			pendingID = sb.State.PendingIncoming.TransferID
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	if pendingID == "" {
-		t.Fatalf("expected pending incoming prompt on B")
+	pendingID := waitPendingTransferID(t, connB)
+	if r := connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendingID, Accept: true}); !r.OK {
+		t.Fatalf("respond_incoming accept failed: %+v", r)
 	}
 
-	// Driver taps Accept on B.
-	accResp := connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendingID, Accept: true})
-	if !accResp.OK {
-		t.Fatalf("respond_incoming accept failed: %+v", accResp)
+	doneB := waitTransferDoneEvent(t, evsB)
+	if !doneB.OK || len(doneB.Files) != 1 {
+		t.Fatalf("expected inbound transfer_done with 1 DeliveredFile on B, got %+v", doneB)
+	}
+	wantDir := filepath.Join(dirB, "oap", "oap_12305", "data", "received")
+	if filepath.Dir(doneB.Files[0].Path) != wantDir {
+		t.Fatalf("expected file delivered directly into %q, got %q", wantDir, doneB.Files[0].Path)
+	}
+	gotBytes, err := os.ReadFile(doneB.Files[0].Path)
+	if err != nil || !bytes.Equal(gotBytes, sampleData) {
+		t.Fatalf("delivered file mismatch: got %q want %q err=%v", gotBytes, sampleData, err)
+	}
+	if !daemonB.settings.IsTrustedForApp("localsend", daemonA.identity.Fingerprint) {
+		t.Fatalf("expected A trusted for localsend after Accept")
+	}
+	if daemonB.settings.IsTrustedForApp("other_app", daemonA.identity.Fingerprint) {
+		t.Fatalf("trust must NOT leak to other apps")
 	}
 
-	// Wait for inbox item on B and verify exact byte contents.
-	var inboxItems []SpoolItem
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		lr := connB.call(t, IPCRequest{Op: "list_inbox"})
-		if len(lr.Items) == 1 {
-			inboxItems = lr.Items
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	if len(inboxItems) != 1 {
-		t.Fatalf("expected 1 inbox item on B, got %d", len(inboxItems))
-	}
-	if inboxItems[0].StoredPath == "" {
-		t.Fatalf("expected inbox item StoredPath to be populated")
-	}
-	_, savedDiskPath, err := daemonB.storage.GetPath("inbox", inboxItems[0].ID)
-	if err != nil {
-		t.Fatalf("GetPath inbox: %v", err)
-	}
-	gotBytes, _ := os.ReadFile(savedDiskPath)
-	if !bytes.Equal(gotBytes, sampleData) {
-		t.Fatalf("received file bytes mismatch: got %q want %q", gotBytes, sampleData)
-	}
-	// Accepting once records A as a trusted device.
-	if !daemonB.settings.IsTrusted(daemonA.identity.Fingerprint) {
-		t.Fatalf("expected A to be recorded in B's trusted devices after Accept")
-	}
-
-	// 4. Enable AutoAcceptTrusted on B -> second transfer completes without user prompt!
+	// 2. Enable per-app Auto-Accept on B -> second transfer delivers automatically without prompt!
 	yes := true
-	if r := connB.call(t, IPCRequest{Op: "set_settings", AutoAccept: &yes}); !r.OK {
-		t.Fatalf("set_settings autoAccept failed: %+v", r)
+	if r := connB.call(t, IPCRequest{Op: "set_auto_accept", AutoAccept: &yes}); !r.OK || !r.State.AutoAcceptTrusted {
+		t.Fatalf("set_auto_accept(true) failed: %+v", r)
 	}
-	if r := connA.call(t, IPCRequest{Op: "send_outbox", PeerID: peersA[0].ID, FileID: enqResp.Item.ID}); !r.OK {
-		t.Fatalf("second send_outbox failed: %+v", r)
+	drainEvents(evsB)
+	if r := connA.call(t, IPCRequest{Op: "send_file", PeerID: peersA[0].ID, Path: samplePath}); !r.OK {
+		t.Fatalf("second send_file failed: %+v", r)
 	}
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		lr := connB.call(t, IPCRequest{Op: "list_inbox"})
-		if len(lr.Items) == 2 {
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	if lr := connB.call(t, IPCRequest{Op: "list_inbox"}); len(lr.Items) != 2 {
-		t.Fatalf("expected auto-accepted second file in B inbox, got %d", len(lr.Items))
+	doneB2 := waitTransferDoneEvent(t, evsB)
+	if !doneB2.OK || len(doneB2.Files) != 1 || doneB2.Files[0].FileName != "capture (1).jsonl" {
+		t.Fatalf("expected auto-accepted deduplicated file capture (1).jsonl, got %+v", doneB2)
 	}
 
-	// 5. Disable AutoAcceptTrusted -> test Decline flow returns cleanly with no new file.
+	// 3. Disable Auto-Accept -> Decline leaves no 3rd file.
 	no := false
-	if r := connB.call(t, IPCRequest{Op: "set_settings", AutoAccept: &no}); !r.OK {
-		t.Fatalf("set_settings autoAccept=false failed: %+v", r)
+	if r := connB.call(t, IPCRequest{Op: "set_auto_accept", AutoAccept: &no}); !r.OK {
+		t.Fatalf("set_auto_accept(false) failed: %+v", r)
 	}
-	if r := connA.call(t, IPCRequest{Op: "send_outbox", PeerID: peersA[0].ID, FileID: enqResp.Item.ID}); !r.OK {
-		t.Fatalf("third send_outbox failed: %+v", r)
+	if r := connA.call(t, IPCRequest{Op: "send_file", PeerID: peersA[0].ID, Path: samplePath}); !r.OK {
+		t.Fatalf("third send_file failed: %+v", r)
 	}
-	pendingID = ""
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		sb := connB.call(t, IPCRequest{Op: "state"})
-		if sb.State != nil && sb.State.PendingIncoming != nil {
-			pendingID = sb.State.PendingIncoming.TransferID
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	if pendingID == "" {
-		t.Fatalf("expected pending incoming prompt for decline test")
-	}
+	pendingID = waitPendingTransferID(t, connB)
 	if r := connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendingID, Accept: false}); !r.OK {
-		t.Fatalf("respond_incoming decline failed: %+v", r)
+		t.Fatalf("decline failed: %+v", r)
 	}
-	time.Sleep(150 * time.Millisecond)
-	if lr := connB.call(t, IPCRequest{Op: "list_inbox"}); len(lr.Items) != 2 {
-		t.Fatalf("declined transfer must not add file to inbox, got %d", len(lr.Items))
+	time.Sleep(120 * time.Millisecond)
+	entries, _ := os.ReadDir(wantDir)
+	if len(entries) != 2 {
+		t.Fatalf("expected still 2 files in %s after decline, got %d", wantDir, len(entries))
 	}
 
-	// 6. Stop sharing -> firewalls immediately disabled & server stops accepting.
-	connA.call(t, IPCRequest{Op: "stop_sharing"})
-	connB.call(t, IPCRequest{Op: "stop_sharing"})
-	if fwA.active || fwB.active {
-		t.Fatalf("expected firewalls disabled after stop_sharing")
+	// 4. Stop leases -> firewalls disabled immediately.
+	connA.call(t, IPCRequest{Op: "stop_discovery"})
+	connB.call(t, IPCRequest{Op: "stop_receive"})
+	waitCondition(t, 2*time.Second, "firewalls disabled", func() bool {
+		return !fwA.isActive() && !fwB.isActive()
+	})
+}
+
+func TestExclusiveReceivePreemptionLockoutDrainingAndDiagnostics(t *testing.T) {
+	dirB := t.TempDir()
+	fwB := &spyFirewall{}
+	mn := newMemNet()
+
+	daemonB, cleanupB := startTestDaemon(t, dirB, fwB, mn, 54032, 5*time.Second, nil)
+	defer cleanupB()
+
+	senderID, err := LoadOrCreateIdentity(t.TempDir())
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity sender: %v", err)
+	}
+	senderHTTP := newMemMTLSClient(t, senderID, mn)
+
+	evsApp1 := make(chan IPCResponse, 64)
+	evsApp2 := make(chan IPCResponse, 64)
+	evsLS := make(chan IPCResponse, 64)
+
+	connApp1 := newTestRPCClientWithEvents(t, daemonB, PeerIdentity{UID: 12301, GID: 12301, PID: 101, AppID: "cluster_metrics"}, evsApp1)
+	defer connApp1.Close()
+	connApp2 := newTestRPCClientWithEvents(t, daemonB, PeerIdentity{UID: 12302, GID: 12302, PID: 102, AppID: "hybrid_capture"}, evsApp2)
+	defer connApp2.Close()
+	connLS := newTestRPCClientWithEvents(t, daemonB, PeerIdentity{UID: 12305, GID: 12305, PID: 105, AppID: "localsend"}, evsLS)
+	defer connLS.Close()
+
+	// 1. App1 acquires exclusive Receive Lease with extension filter [".json"].
+	r1 := connApp1.call(t, IPCRequest{
+		Op:               "start_receive",
+		DurationSec:      300,
+		DestSubdir:       "imports",
+		AppName:          "Cluster Metrics",
+		AcceptExtensions: []string{".json"},
+	})
+	if !r1.OK || !r1.State.Receiving || r1.State.ReceiveOwner != "self" {
+		t.Fatalf("App1 start_receive failed: %+v", r1)
+	}
+	baseURL := fmt.Sprintf("https://127.0.0.1:%d", r1.State.Port)
+
+	// Disallowed .mp4 extension MUST be auto-rejected with HTTP 403 and no prompt!
+	statusMP4, _, _ := postPrepareUpload(t, senderHTTP, baseURL, "Phone", senderID.Fingerprint, "clip.mp4", 128, "video/mp4")
+	if statusMP4 != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed .mp4 extension, got %d", statusMP4)
+	}
+	if s := connApp1.call(t, IPCRequest{Op: "state"}); s.State.PendingIncoming != nil {
+		t.Fatalf("disallowed extension must not create prompt: %+v", s.State.PendingIncoming)
+	}
+
+	// Allowed .json creates a pending prompt ONLY visible to App1.
+	prepErrCh := make(chan int, 1)
+	go func() {
+		code, _, _ := postPrepareUpload(t, senderHTTP, baseURL, "Phone", senderID.Fingerprint, "layout.json", 16, "application/json")
+		prepErrCh <- code
+	}()
+	pendID1 := waitPendingTransferID(t, connApp1)
+
+	// Privacy & ownership enforcement: App2 must NOT see App1's PendingIncoming and gets 403 on respond/cancel.
+	sApp2 := connApp2.call(t, IPCRequest{Op: "state"})
+	if sApp2.State.PendingIncoming != nil || sApp2.State.ReceiveOwner != "other" {
+		t.Fatalf("App2 must not see App1 pending prompt: %+v", sApp2.State)
+	}
+	if bad := connApp2.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendID1, Accept: true}); bad.OK || bad.Status != 403 {
+		t.Fatalf("expected 403 when non-owner calls respond_incoming, got %+v", bad)
+	}
+	if bad := connApp2.call(t, IPCRequest{Op: "cancel_transfer"}); bad.OK || bad.Status != 403 {
+		t.Fatalf("expected 403 when non-owner calls cancel_transfer on pending prompt, got %+v", bad)
+	}
+
+	// 2. Preemption when idle (no accepted transfer active): App2 calling start_receive preempts App1!
+	drainEvents(evsApp1)
+	r2 := connApp2.call(t, IPCRequest{
+		Op:          "start_receive",
+		DurationSec: 300,
+		DestSubdir:  "traces",
+		AppName:     "Hybrid Capture",
+	})
+	if !r2.OK || !r2.State.Receiving || r2.State.ReceiveOwner != "self" {
+		t.Fatalf("App2 preemptive start_receive failed: %+v", r2)
+	}
+	waitRevokedEvent(t, evsApp1, "preempted")
+	if code := <-prepErrCh; code != http.StatusForbidden {
+		t.Fatalf("expected preempted pending /prepare-upload to return 403, got %d", code)
+	}
+
+	// 3. Active inbound transfer -> 409 lockout + Busy projection + Diagnostics + DRAINING background continuation!
+	payload := []byte("{\"hybrid\":true,\"soc\":74.5}\n")
+	type prepRes struct {
+		code      int
+		sessionID string
+		token     string
+	}
+	prepCh := make(chan prepRes, 1)
+	go func() {
+		code, sid, tok := postPrepareUpload(t, senderHTTP, baseURL, "Driver iPhone", senderID.Fingerprint, "trace.jsonl", int64(len(payload)), "application/json")
+		prepCh <- prepRes{code: code, sessionID: sid, token: tok}
+	}()
+
+	pendID2 := waitPendingTransferID(t, connApp2)
+	drainEvents(evsApp1)
+	drainEvents(evsApp2)
+	drainEvents(evsLS)
+	if acc := connApp2.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendID2, Accept: true}); !acc.OK {
+		t.Fatalf("App2 accept failed: %+v", acc)
+	}
+	pr := <-prepCh
+	if pr.code != http.StatusOK || pr.sessionID == "" || pr.token == "" {
+		t.Fatalf("expected accepted prepare-upload 200 OK, got %+v", pr)
+	}
+
+	// Stream the upload body via an io.Pipe so we can deterministically pause mid-upload!
+	bodyRd, bodyWr := io.Pipe()
+	uploadDoneCh := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/localsend/v2/upload?sessionId=%s&fileId=f1&token=%s", baseURL, pr.sessionID, pr.token), bodyRd)
+		req.ContentLength = int64(len(payload))
+		resp, err := senderHTTP.Do(req)
+		if err != nil {
+			uploadDoneCh <- -1
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		uploadDoneCh <- resp.StatusCode
+	}()
+
+	// Write first 10 bytes so the upload is actively mid-stream.
+	if _, err := bodyWr.Write(payload[:10]); err != nil {
+		t.Fatalf("pipe write first chunk: %v", err)
+	}
+
+	// Mid-transfer lockout checks:
+	// - App1 calling start_receive MUST get 409!
+	if lockRcv := connApp1.call(t, IPCRequest{Op: "start_receive"}); lockRcv.OK || lockRcv.Status != 409 {
+		t.Fatalf("expected 409 when App1 calls start_receive during App2 transfer, got %+v", lockRcv)
+	}
+	// - App1 calling send_file MUST get 409!
+	app1Data := filepath.Join(dirB, "oap", "oap_12301", "data")
+	_ = os.MkdirAll(app1Data, 0o755)
+	app1File := filepath.Join(app1Data, "lap.json")
+	_ = os.WriteFile(app1File, []byte("{}"), 0o644)
+	if lockSend := connApp1.call(t, IPCRequest{Op: "send_file", PeerID: "ANY", Path: app1File}); lockSend.OK || lockSend.Status != 409 {
+		t.Fatalf("expected 409 when App1 calls send_file during App2 transfer, got %+v", lockSend)
+	}
+	// - App1's projected state MUST report Busy=true, ActiveTransfer=nil (no filename leakage!).
+	sApp1Busy := connApp1.call(t, IPCRequest{Op: "state"})
+	if !sApp1Busy.State.Busy || sApp1Busy.State.ActiveTransfer != nil {
+		t.Fatalf("expected App1 Busy=true and ActiveTransfer=nil, got %+v", sApp1Busy.State)
+	}
+	// - Non-localsend app calling debug_status / debug_force_reset MUST get 403!
+	if badDbg := connApp1.call(t, IPCRequest{Op: "debug_status"}); badDbg.OK || badDbg.Status != 403 {
+		t.Fatalf("expected 403 for non-localsend debug_status, got %+v", badDbg)
+	}
+	if badRst := connApp1.call(t, IPCRequest{Op: "debug_force_reset"}); badRst.OK || badRst.Status != 403 {
+		t.Fatalf("expected 403 for non-localsend debug_force_reset, got %+v", badRst)
+	}
+	// - Standalone localsend app calling debug_status SUCCEEDS and sees session owner without filenames.
+	dbgResp := connLS.call(t, IPCRequest{Op: "debug_status"})
+	if !dbgResp.OK || dbgResp.Debug == nil || dbgResp.Debug.ReceiveLease == nil || dbgResp.Debug.ReceiveLease.OwnerApp != "hybrid_capture" || dbgResp.Debug.ActiveTransfer == nil || dbgResp.Debug.ActiveTransfer.OwnerApp != "hybrid_capture" {
+		t.Fatalf("unexpected debug_status snapshot: %+v", dbgResp.Debug)
+	}
+
+	// Simulate driver switching from Hybrid Capture to BMW Navigation mid-transfer:
+	// App2 calls stop_receive({ ifIdle: true }) -> lease transitions to DRAINING instead of aborting!
+	stopIfIdle := connApp2.call(t, IPCRequest{Op: "stop_receive", IfIdle: true})
+	if !stopIfIdle.OK || !stopIfIdle.State.Draining || stopIfIdle.State.Receiving {
+		t.Fatalf("expected stop_receive(ifIdle=true) to enter Draining=true, got %+v", stopIfIdle.State)
+	}
+	dbgDrain := connLS.call(t, IPCRequest{Op: "debug_status"})
+	if dbgDrain.Debug.ReceiveLease == nil || dbgDrain.Debug.ReceiveLease.State != "draining" {
+		t.Fatalf("expected debug_status to report state=draining, got %+v", dbgDrain.Debug.ReceiveLease)
+	}
+
+	// Finish streaming the rest of the upload in the background!
+	if _, err := bodyWr.Write(payload[10:]); err != nil {
+		t.Fatalf("pipe write remaining chunk: %v", err)
+	}
+	_ = bodyWr.Close()
+
+	if upCode := <-uploadDoneCh; upCode != http.StatusOK {
+		t.Fatalf("expected streaming /upload to finish with 200 OK while draining, got %d", upCode)
+	}
+
+	// App2 MUST receive unicast transfer_done with the delivered file in oap_12302/data/traces/trace.jsonl.
+	doneApp2 := waitTransferDoneEvent(t, evsApp2)
+	if !doneApp2.OK || len(doneApp2.Files) != 1 {
+		t.Fatalf("expected App2 transfer_done after background drain, got %+v", doneApp2)
+	}
+	wantTracePath := filepath.Join(dirB, "oap", "oap_12302", "data", "traces", "trace.jsonl")
+	if doneApp2.Files[0].Path != wantTracePath {
+		t.Fatalf("expected delivered path %q, got %q", wantTracePath, doneApp2.Files[0].Path)
+	}
+	gotTrace, err := os.ReadFile(wantTracePath)
+	if err != nil || !bytes.Equal(gotTrace, payload) {
+		t.Fatalf("drained file bytes mismatch: got %q want %q err=%v", gotTrace, payload, err)
+	}
+
+	// Neither App1 nor localsend may have received App2's inbound transfer_done event!
+	assertNoTransferDone(t, evsApp1, "App1")
+	assertNoTransferDone(t, evsLS, "localsend")
+
+	// Once draining completes and no other leases exist, ReceiveLease is released and firewall turns off automatically!
+	waitCondition(t, 2*time.Second, "draining lease released and firewall disabled", func() bool {
+		st := connApp2.call(t, IPCRequest{Op: "state"})
+		return !st.State.Draining && !st.State.Receiving && st.State.ReceiveOwner == "none" && !fwB.isActive()
+	})
+
+	// 4. Per-app Auto-Accept isolation:
+	// Sender cert was accepted by App2 ("hybrid_capture"), NOT App1 ("cluster_metrics").
+	// Even if BOTH enable Auto-Accept, when App1 acquires Receive, sender MUST still prompt App1!
+	yes := true
+	connApp2.call(t, IPCRequest{Op: "set_auto_accept", AutoAccept: &yes})
+	connApp1.call(t, IPCRequest{Op: "set_auto_accept", AutoAccept: &yes})
+	r1Again := connApp1.call(t, IPCRequest{Op: "start_receive", DurationSec: 180, DestSubdir: "imports", AppName: "Cluster Metrics"})
+	if !r1Again.OK {
+		t.Fatalf("App1 second start_receive failed: %+v", r1Again)
+	}
+	baseURL2 := fmt.Sprintf("https://127.0.0.1:%d", r1Again.State.Port)
+	prepIsoCh := make(chan int, 1)
+	go func() {
+		code, _, _ := postPrepareUpload(t, senderHTTP, baseURL2, "Driver iPhone", senderID.Fingerprint, "dash.json", 4, "application/json")
+		prepIsoCh <- code
+	}()
+	// Must wait in PendingIncoming on App1 rather than auto-accepting!
+	_ = waitPendingTransferID(t, connApp1)
+
+	// 5. Test debug_force_reset from standalone localsend app while App1 holds that stuck session!
+	drainEvents(evsApp1)
+	rst := connLS.call(t, IPCRequest{Op: "debug_force_reset"})
+	if !rst.OK || rst.Debug == nil || rst.Debug.SharingActive || rst.Debug.ReceiveLease != nil {
+		t.Fatalf("debug_force_reset failed: %+v", rst)
+	}
+	waitRevokedEvent(t, evsApp1, "reset")
+	<-prepIsoCh
+	if fwB.isActive() {
+		t.Fatalf("expected firewall disabled after debug_force_reset")
 	}
 }
 
 func TestOutboundMTLSWithMismatchedAcceptableCAs(t *testing.T) {
-	// Reproduces LocalSend v2.2 (iOS/Rust): server mandates a client certificate AND advertises
-	// its own self-signed DN ("CN=LocalSend User") in CertificateRequest.AcceptableCAs.
-	// Without tls.Config.GetClientCertificate, Go omits the client cert and fails with
-	// "remote error: tls: certificate required".
 	dir := t.TempDir()
 	settings, err := LoadSettingsStore(dir)
 	if err != nil {
@@ -498,12 +790,11 @@ func TestOutboundMTLSWithMismatchedAcceptableCAs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOrCreateIdentity: %v", err)
 	}
-	st, err := NewStorage(dir, filepath.Join(dir, "usb"), settings)
+	st, err := NewStorage(dir, settings)
 	if err != nil {
 		t.Fatalf("NewStorage: %v", err)
 	}
 
-	// Build a foreign self-signed server cert with DN "CN=LocalSend User" and put it in ClientCAs.
 	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("gen server key: %v", err)
@@ -531,7 +822,7 @@ func TestOutboundMTLSWithMismatchedAcceptableCAs(t *testing.T) {
 	tlsLn := tls.NewListener(rawLn, &tls.Config{
 		Certificates: []tls.Certificate{{Certificate: [][]byte{srvDER}, PrivateKey: srvKey, Leaf: srvLeaf}},
 		ClientAuth:   tls.RequireAnyClientCert,
-		ClientCAs:    caPool, // Advertises CN=LocalSend User in AcceptableCAs!
+		ClientCAs:    caPool,
 		MinVersion:   tls.VersionTLS13,
 	})
 	defer tlsLn.Close()
@@ -577,14 +868,8 @@ func TestOutboundMTLSWithMismatchedAcceptableCAs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SendFiles against mismatched AcceptableCAs server failed: %v (state=%+v)", err, tr)
 	}
-	if tr.State != "done" {
-		t.Fatalf("expected transfer state done, got %+v", tr)
-	}
-	if gotClientFP != id.Fingerprint {
-		t.Fatalf("server saw client fingerprint %q, want %q", gotClientFP, id.Fingerprint)
-	}
-	if !bytes.Equal(gotUpload, want) {
-		t.Fatalf("uploaded bytes mismatch: got %q want %q", gotUpload, want)
+	if tr.State != "done" || gotClientFP != id.Fingerprint || !bytes.Equal(gotUpload, want) {
+		t.Fatalf("unexpected mTLS upload outcome: tr=%+v fp=%q bytes=%q", tr, gotClientFP, gotUpload)
 	}
 }
 
@@ -600,20 +885,16 @@ func TestSendMultipleFilesIPCAndSandboxValidation(t *testing.T) {
 	daemonB, cleanupB := startTestDaemon(t, dirB, fwB, mn, 54012, 5*time.Second, nil)
 	defer cleanupB()
 
-	connA := newTestRPCClientAs(t, daemonA, PeerIdentity{
-		UID:   12302,
-		GID:   12302,
-		PID:   os.Getpid(),
-		AppID: "oap_12302",
-	})
+	evsB := make(chan IPCResponse, 32)
+	connA := newTestRPCClientAs(t, daemonA, PeerIdentity{UID: 12302, GID: 12302, PID: os.Getpid(), AppID: "dashcam_sender"})
 	defer connA.Close()
-	connB := newTestRPCClient(t, daemonB)
+	connB := newTestRPCClientWithEvents(t, daemonB, PeerIdentity{UID: 12305, GID: 12305, PID: os.Getpid(), AppID: "localsend"}, evsB)
 	defer connB.Close()
 
-	stA := connA.call(t, IPCRequest{Op: "start_sharing", DurationSec: 180})
-	stB := connB.call(t, IPCRequest{Op: "start_sharing", DurationSec: 180})
+	stA := connA.call(t, IPCRequest{Op: "start_discovery", DurationSec: 180})
+	stB := connB.call(t, IPCRequest{Op: "start_receive", DurationSec: 180, DestSubdir: "received", AppName: "LocalSend"})
 	if !stA.OK || !stB.OK {
-		t.Fatalf("start_sharing failed: A=%+v B=%+v", stA, stB)
+		t.Fatalf("session start failed: A=%+v B=%+v", stA, stB)
 	}
 	if err := daemonA.discovery.ProbePeer("https", "127.0.0.1", stB.State.Port); err != nil {
 		t.Fatalf("ProbePeer A->B failed: %v", err)
@@ -623,12 +904,10 @@ func TestSendMultipleFilesIPCAndSandboxValidation(t *testing.T) {
 		t.Fatalf("expected 1 peer on A, got %+v", peersA)
 	}
 
-	// Empty file list must be rejected.
-	if r := connA.call(t, IPCRequest{Op: "send_multiple_files", PeerID: peersA[0].ID}); r.OK {
-		t.Fatalf("expected empty send_multiple_files to fail")
+	if r := connA.call(t, IPCRequest{Op: "send_multiple_files", PeerID: peersA[0].ID}); r.OK || r.Status != 400 {
+		t.Fatalf("expected empty send_multiple_files to fail with 400, got %+v", r)
 	}
 
-	// Prepare two valid files inside app A's data dir and one forbidden path in another app's dir.
 	appDataA := filepath.Join(dirA, "oap", "oap_12302", "data")
 	otherAppData := filepath.Join(dirA, "oap", "oap_99999", "data")
 	_ = os.MkdirAll(appDataA, 0o755)
@@ -642,7 +921,6 @@ func TestSendMultipleFilesIPCAndSandboxValidation(t *testing.T) {
 	_ = os.WriteFile(f2, d2, 0o644)
 	_ = os.WriteFile(forbidden, []byte("secret"), 0o644)
 
-	// Sandbox check: a batch containing any disallowed path must be rejected cleanly.
 	if r := connA.call(t, IPCRequest{
 		Op:     "send_multiple_files",
 		PeerID: peersA[0].ID,
@@ -650,11 +928,11 @@ func TestSendMultipleFilesIPCAndSandboxValidation(t *testing.T) {
 			{Path: f1, Title: "DriveRecorder_1.mp4", MimeType: "video/mp4"},
 			{Path: forbidden, Title: "secret.txt"},
 		},
-	}); r.OK {
-		t.Fatalf("expected sandbox violation in send_multiple_files to be rejected")
+	}); r.OK || r.Status != 403 {
+		t.Fatalf("expected sandbox violation in send_multiple_files to fail with 403, got %+v", r)
 	}
 
-	// Valid multi-file batch -> ONE incoming prompt on B with TotalFiles == 2.
+	drainEvents(evsB)
 	if r := connA.call(t, IPCRequest{
 		Op:     "send_multiple_files",
 		PeerID: peersA[0].ID,
@@ -676,46 +954,37 @@ func TestSendMultipleFilesIPCAndSandboxValidation(t *testing.T) {
 			totalFiles = sb.State.PendingIncoming.TotalFiles
 			break
 		}
-		time.Sleep(30 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
 	}
 	if pendingID == "" || totalFiles != 2 {
 		t.Fatalf("expected 1 incoming prompt with TotalFiles=2, got id=%q totalFiles=%d", pendingID, totalFiles)
 	}
 
-	// Single Accept on B receives BOTH files cleanly with exact renamed titles and bytes.
 	if r := connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendingID, Accept: true}); !r.OK {
 		t.Fatalf("respond_incoming accept failed: %+v", r)
 	}
-	deadline = time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		lr := connB.call(t, IPCRequest{Op: "list_inbox"})
-		if len(lr.Items) == 2 {
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	lr := connB.call(t, IPCRequest{Op: "list_inbox"})
-	if len(lr.Items) != 2 {
-		t.Fatalf("expected 2 received files in B inbox, got %d", len(lr.Items))
+
+	doneB := waitTransferDoneEvent(t, evsB)
+	if !doneB.OK || len(doneB.Files) != 2 {
+		t.Fatalf("expected 2 delivered files in transfer_done, got %+v", doneB)
 	}
 	gotByName := map[string][]byte{}
-	for _, it := range lr.Items {
-		_, diskPath, err := daemonB.storage.GetPath("inbox", it.ID)
+	for _, df := range doneB.Files {
+		raw, err := os.ReadFile(df.Path)
 		if err != nil {
-			t.Fatalf("GetPath inbox %s: %v", it.ID, err)
+			t.Fatalf("ReadFile %s: %v", df.Path, err)
 		}
-		raw, _ := os.ReadFile(diskPath)
-		gotByName[it.FileName] = raw
+		gotByName[df.FileName] = raw
 	}
 	if !bytes.Equal(gotByName["DriveRecorder_1.mp4"], d1) || !bytes.Equal(gotByName["DriveRecorder_2.mp4"], d2) {
 		t.Fatalf("received batch contents mismatch: got keys=%v", gotByName)
 	}
 
-	connA.call(t, IPCRequest{Op: "stop_sharing"})
-	connB.call(t, IPCRequest{Op: "stop_sharing"})
+	connA.call(t, IPCRequest{Op: "stop_discovery"})
+	connB.call(t, IPCRequest{Op: "stop_receive"})
 }
 
-func TestOutboundEventRoutingDeclineStateOrderAndCancel(t *testing.T) {
+func TestOutboundEventRoutingDeclineStateOrderAndOwnerCancel(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
 	fwA := &spyFirewall{}
@@ -727,20 +996,19 @@ func TestOutboundEventRoutingDeclineStateOrderAndCancel(t *testing.T) {
 	daemonB, cleanupB := startTestDaemon(t, dirB, fwB, mn, 54022, 5*time.Second, nil)
 	defer cleanupB()
 
-	// Connect TWO clients to daemonA: a foreground sender (dashcam_sender) and a background app (localsend).
 	senderEvs := make(chan IPCResponse, 64)
 	bgEvs := make(chan IPCResponse, 64)
-	connSender := newTestRPCClientWithEvents(t, daemonA, PeerIdentity{UID: 12302, GID: 12302, PID: os.Getpid(), AppID: "oap_12302"}, senderEvs)
+	connSender := newTestRPCClientWithEvents(t, daemonA, PeerIdentity{UID: 12302, GID: 12302, PID: os.Getpid(), AppID: "dashcam_sender"}, senderEvs)
 	defer connSender.Close()
-	connBg := newTestRPCClientWithEvents(t, daemonA, PeerIdentity{UID: 12201, GID: 12201, PID: os.Getpid(), AppID: "localsend"}, bgEvs)
+	connBg := newTestRPCClientWithEvents(t, daemonA, PeerIdentity{UID: 12305, GID: 12305, PID: os.Getpid(), AppID: "localsend"}, bgEvs)
 	defer connBg.Close()
-	connB := newTestRPCClient(t, daemonB)
+	connB := newTestRPCClientAs(t, daemonB, PeerIdentity{UID: 12305, GID: 12305, PID: os.Getpid(), AppID: "localsend"})
 	defer connB.Close()
 
-	stA := connSender.call(t, IPCRequest{Op: "start_sharing", DurationSec: 180})
-	stB := connB.call(t, IPCRequest{Op: "start_sharing", DurationSec: 180})
+	stA := connSender.call(t, IPCRequest{Op: "start_discovery", DurationSec: 180})
+	stB := connB.call(t, IPCRequest{Op: "start_receive", DurationSec: 180, DestSubdir: "received"})
 	if !stA.OK || !stB.OK {
-		t.Fatalf("start_sharing failed: A=%+v B=%+v", stA, stB)
+		t.Fatalf("session start failed: A=%+v B=%+v", stA, stB)
 	}
 	if err := daemonA.discovery.ProbePeer("https", "127.0.0.1", stB.State.Port); err != nil {
 		t.Fatalf("ProbePeer A->B failed: %v", err)
@@ -755,46 +1023,11 @@ func TestOutboundEventRoutingDeclineStateOrderAndCancel(t *testing.T) {
 	clipPath := filepath.Join(appData, "clip.mp4")
 	_ = os.WriteFile(clipPath, []byte("sample-clip-payload"), 0o644)
 
-	drain := func(ch chan IPCResponse) {
-		for {
-			select {
-			case <-ch:
-			default:
-				return
-			}
-		}
-	}
-	waitPendingOnB := func() string {
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			sb := connB.call(t, IPCRequest{Op: "state"})
-			if sb.State != nil && sb.State.PendingIncoming != nil {
-				return sb.State.PendingIncoming.TransferID
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
-		t.Fatalf("timed out waiting for pending incoming prompt on B")
-		return ""
-	}
 	waitTransferDoneAndCheckNoStaleState := func(wantState string) IPCResponse {
-		var doneEv IPCResponse
-		found := false
-		deadline := time.After(4 * time.Second)
-		for !found {
-			select {
-			case ev := <-senderEvs:
-				if ev.Type == "transfer_done" {
-					doneEv = ev
-					found = true
-				}
-			case <-deadline:
-				t.Fatalf("timed out waiting for sender transfer_done (wantState=%s)", wantState)
-			}
-		}
+		doneEv := waitTransferDoneEvent(t, senderEvs)
 		if doneEv.Transfer == nil || doneEv.Transfer.State != wantState {
 			t.Fatalf("unexpected transfer_done: %+v (wantState=%s)", doneEv.Transfer, wantState)
 		}
-		// Inspect all subsequent state events for 150ms: NONE may have a stale non-nil ActiveTransfer!
 		quiet := time.After(150 * time.Millisecond)
 		for {
 			select {
@@ -807,27 +1040,14 @@ func TestOutboundEventRoutingDeclineStateOrderAndCancel(t *testing.T) {
 			}
 		}
 	}
-	assertNoBgTransferDone := func(phase string) {
-		for {
-			select {
-			case ev := <-bgEvs:
-				if ev.Type == "transfer_done" {
-					t.Fatalf("background client unexpectedly received outbound transfer_done during %s: %+v", phase, ev.Transfer)
-				}
-			default:
-				return
-			}
-		}
-	}
 
-	// Part A: Receiver declines -> sender gets transfer_done(error: Declined...) with NO stale activeTransfer afterward,
-	// and background client gets ZERO transfer_done events.
-	drain(senderEvs)
-	drain(bgEvs)
+	// Part A: Receiver declines -> sender gets transfer_done(error: Declined...) with NO stale activeTransfer afterward.
+	drainEvents(senderEvs)
+	drainEvents(bgEvs)
 	if r := connSender.call(t, IPCRequest{Op: "send_file", PeerID: peersA[0].ID, Path: clipPath, Title: "clip.mp4"}); !r.OK {
 		t.Fatalf("send_file failed: %+v", r)
 	}
-	pendID := waitPendingOnB()
+	pendID := waitPendingTransferID(t, connB)
 	if r := connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendID, Accept: false}); !r.OK {
 		t.Fatalf("decline failed: %+v", r)
 	}
@@ -835,38 +1055,184 @@ func TestOutboundEventRoutingDeclineStateOrderAndCancel(t *testing.T) {
 	if !strings.Contains(declEv.Transfer.Error, "Declined") {
 		t.Fatalf("expected Declined error, got %q", declEv.Transfer.Error)
 	}
-	assertNoBgTransferDone("decline")
+	assertNoTransferDone(t, bgEvs, "background client during decline")
 
-	// Part B: Sender cancels while waiting for receiver -> sender gets transfer_done(cancelled) and NO stale state.
-	drain(senderEvs)
-	drain(bgEvs)
+	// Part B: Non-owner cannot cancel sender's outbound transfer (403); sender can cancel cleanly.
+	drainEvents(senderEvs)
+	drainEvents(bgEvs)
 	if r := connSender.call(t, IPCRequest{Op: "send_file", PeerID: peersA[0].ID, Path: clipPath, Title: "clip.mp4"}); !r.OK {
 		t.Fatalf("send_file (cancel test) failed: %+v", r)
 	}
-	pendB := waitPendingOnB()
+	pendB := waitPendingTransferID(t, connB)
+	if badCancel := connBg.call(t, IPCRequest{Op: "cancel_transfer"}); badCancel.OK || badCancel.Status != 403 {
+		t.Fatalf("expected 403 when non-owner tries to cancel outbound transfer, got %+v", badCancel)
+	}
 	if r := connSender.call(t, IPCRequest{Op: "cancel_transfer"}); !r.OK {
 		t.Fatalf("cancel_transfer failed: %+v", r)
 	}
 	waitTransferDoneAndCheckNoStaleState("cancelled")
-	assertNoBgTransferDone("cancel")
-	// Clear B's pending prompt from the aborted Part B attempt before Part C.
+	assertNoTransferDone(t, bgEvs, "background client during cancel")
 	_ = connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendB, Accept: false})
 
-	// Part C: Receiver accepts -> ONLY sender gets transfer_done(done); background client gets ZERO transfer_done.
-	drain(senderEvs)
-	drain(bgEvs)
+	// Part C: Receiver accepts -> ONLY sender gets transfer_done(done).
+	drainEvents(senderEvs)
+	drainEvents(bgEvs)
 	if r := connSender.call(t, IPCRequest{Op: "send_file", PeerID: peersA[0].ID, Path: clipPath, Title: "clip.mp4"}); !r.OK {
 		t.Fatalf("send_file (accept test) failed: %+v", r)
 	}
-	pendID = waitPendingOnB()
+	pendID = waitPendingTransferID(t, connB)
 	if r := connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendID, Accept: true}); !r.OK {
 		t.Fatalf("accept failed: %+v", r)
 	}
 	waitTransferDoneAndCheckNoStaleState("done")
-	assertNoBgTransferDone("accept")
+	assertNoTransferDone(t, bgEvs, "background client during accept")
 
-	connSender.call(t, IPCRequest{Op: "stop_sharing"})
-	connB.call(t, IPCRequest{Op: "stop_sharing"})
+	connSender.call(t, IPCRequest{Op: "stop_discovery"})
+	connB.call(t, IPCRequest{Op: "stop_receive"})
+}
+
+// --- Test Helpers ---
+
+func newMemMTLSClient(t *testing.T, id *Identity, mn *memNet) *http.Client {
+	t.Helper()
+	certFn, err := id.SecurityContext().ClientCertificateFunc()
+	if err != nil {
+		t.Fatalf("ClientCertificateFunc: %v", err)
+	}
+	return &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			DialContext: mn.DialContext,
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify:   true,
+				GetClientCertificate: certFn,
+				MinVersion:           tls.VersionTLS12,
+			},
+		},
+	}
+}
+
+func postPrepareUpload(t *testing.T, cl *http.Client, baseURL, alias, fp, fileName string, size int64, fileType string) (int, string, string) {
+	t.Helper()
+	body := map[string]interface{}{
+		"info": map[string]interface{}{
+			"alias":       alias,
+			"version":     "2.1",
+			"deviceModel": "iPhone",
+			"deviceType":  "mobile",
+			"fingerprint": strings.ToLower(fp),
+			"port":        53317,
+			"protocol":    "https",
+		},
+		"files": map[string]interface{}{
+			"f1": map[string]interface{}{
+				"id":       "f1",
+				"fileName": fileName,
+				"size":     size,
+				"fileType": fileType,
+			},
+		},
+	}
+	raw, _ := json.Marshal(body)
+	resp, err := cl.Post(baseURL+"/api/localsend/v2/prepare-upload", "application/json", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("postPrepareUpload: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode, "", ""
+	}
+	var parsed struct {
+		SessionID string            `json:"sessionId"`
+		Files     map[string]string `json:"files"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&parsed)
+	return resp.StatusCode, parsed.SessionID, parsed.Files["f1"]
+}
+
+func drainEvents(ch chan IPCResponse) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+func waitPendingTransferID(t *testing.T, cl *testRPCClient) string {
+	t.Helper()
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		sb := cl.call(t, IPCRequest{Op: "state"})
+		if sb.State != nil && sb.State.PendingIncoming != nil {
+			return sb.State.PendingIncoming.TransferID
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for PendingIncoming prompt")
+	return ""
+}
+
+func waitTransferDoneEvent(t *testing.T, ch <-chan IPCResponse) IPCResponse {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type == "transfer_done" {
+				return ev
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for transfer_done event")
+			return IPCResponse{}
+		}
+	}
+}
+
+func waitRevokedEvent(t *testing.T, ch <-chan IPCResponse, wantReason string) {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type == "receive_revoked" {
+				if ev.Reason != wantReason {
+					t.Fatalf("expected receive_revoked reason %q, got %q", wantReason, ev.Reason)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for receive_revoked(%s)", wantReason)
+		}
+	}
+}
+
+func assertNoTransferDone(t *testing.T, ch <-chan IPCResponse, who string) {
+	t.Helper()
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Type == "transfer_done" {
+				t.Fatalf("%s unexpectedly received transfer_done: %+v", who, ev)
+			}
+		default:
+			return
+		}
+	}
+}
+
+func waitCondition(t *testing.T, timeout time.Duration, desc string, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
 }
 
 type memListener struct {
@@ -942,7 +1308,7 @@ func startTestDaemon(t *testing.T, dataDir string, fw Firewall, mn *memNet, port
 	if err != nil {
 		t.Fatalf("LoadOrCreateIdentity: %v", err)
 	}
-	st, err := NewStorage(dataDir, filepath.Join(dataDir, "usb"), settings)
+	st, err := NewStorage(dataDir, settings)
 	if err != nil {
 		t.Fatalf("NewStorage: %v", err)
 	}
@@ -953,13 +1319,10 @@ func startTestDaemon(t *testing.T, dataDir string, fw Firewall, mn *memNet, port
 			onIdle()
 		}
 	})
-	// Route HTTPS mTLS client & server through in-memory net.Pipe (runs real TLS 1.3 + HTTP inside sandbox).
 	d.proto.SetDialContext(mn.DialContext)
 	d.discovery.SetDialContext(mn.DialContext)
 	d.listenTCPFn = func(bindIP net.IP, p int) (net.Listener, int, error) {
-		addr := bindIP.String() + ":" + string([]byte{
-			byte('0' + (p/10000)%10), byte('0' + (p/1000)%10), byte('0' + (p/100)%10), byte('0' + (p/10)%10), byte('0' + p%10),
-		})
+		addr := fmt.Sprintf("%s:%d", bindIP.String(), p)
 		return mn.Listen(addr), p, nil
 	}
 	d.resetIdleTimer()
@@ -976,11 +1339,6 @@ type testRPCClient struct {
 	replies map[string]chan IPCResponse
 	events  chan IPCResponse
 	async   bool
-}
-
-func newTestRPCClient(t *testing.T, d *Daemon) *testRPCClient {
-	t.Helper()
-	return newTestRPCClientAs(t, d, PeerIdentity{UID: 0, GID: 0, PID: os.Getpid(), AppID: "root"})
 }
 
 func newTestRPCClientAs(t *testing.T, d *Daemon, peer PeerIdentity) *testRPCClient {

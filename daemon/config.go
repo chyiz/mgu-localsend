@@ -5,18 +5,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	DefaultAutoOffSec    = 300               // 5 minutes
-	DefaultMaxSpoolBytes = 200 * 1024 * 1024 // 200 MiB across inbox + outbox
-	DefaultMinFreeBytes  = 500 * 1024 * 1024 // Always keep >= 500 MiB free on /var/opt
+	DefaultReceiveSec   = 300               // 5 minutes default receive lease TTL
+	DefaultDiscoverySec = 180               // 3 minutes default discovery lease TTL
+	DefaultMaxFileBytes = 512 * 1024 * 1024 // 512 MiB default per-file cap
+	DefaultMinFreeBytes = 500 * 1024 * 1024 // Always keep >= 500 MiB free on target filesystem
 )
 
-// TrustedDevice remembers a previously approved phone/laptop by certificate fingerprint.
+// TrustedDevice remembers a previously approved phone/laptop by verified TLS certificate fingerprint.
 type TrustedDevice struct {
 	Fingerprint string `json:"fingerprint"`
 	Alias       string `json:"alias"`
@@ -24,14 +26,17 @@ type TrustedDevice struct {
 	AddedAt     int64  `json:"addedAt"`
 }
 
-// Settings holds persisted user preferences for mgu-localsend.
-type Settings struct {
-	Alias             string                   `json:"alias"`
-	AutoOffSec        int                      `json:"autoOffSec"`
+// AppSettings holds per-app isolated trust preferences (keyed by kernel-verified OAP AppID).
+type AppSettings struct {
 	AutoAcceptTrusted bool                     `json:"autoAcceptTrusted"`
 	Trusted           map[string]TrustedDevice `json:"trusted"`
-	MaxSpoolBytes     int64                    `json:"maxSpoolBytes"`
-	MinFreeBytes      int64                    `json:"minFreeBytes"`
+}
+
+// Settings holds persisted daemon preferences: one global car Alias + per-app trust scopes.
+type Settings struct {
+	Alias        string                 `json:"alias"`
+	MinFreeBytes int64                  `json:"minFreeBytes"`
+	Apps         map[string]AppSettings `json:"apps"`
 }
 
 // SettingsStore provides thread-safe persisted access to Settings.
@@ -50,12 +55,9 @@ func LoadSettingsStore(dataDir string) (*SettingsStore, error) {
 	s := &SettingsStore{
 		path: p,
 		cur: Settings{
-			Alias:             GenerateRandomAlias(),
-			AutoOffSec:        DefaultAutoOffSec,
-			AutoAcceptTrusted: false,
-			Trusted:           map[string]TrustedDevice{},
-			MaxSpoolBytes:     DefaultMaxSpoolBytes,
-			MinFreeBytes:      DefaultMinFreeBytes,
+			Alias:        GenerateRandomAlias(),
+			MinFreeBytes: DefaultMinFreeBytes,
+			Apps:         map[string]AppSettings{},
 		},
 	}
 
@@ -66,30 +68,23 @@ func LoadSettingsStore(dataDir string) (*SettingsStore, error) {
 			if strings.TrimSpace(loaded.Alias) != "" {
 				s.cur.Alias = sanitizeAlias(loaded.Alias)
 			}
-			if isAllowedAutoOff(loaded.AutoOffSec) {
-				s.cur.AutoOffSec = loaded.AutoOffSec
-			}
-			s.cur.AutoAcceptTrusted = loaded.AutoAcceptTrusted
-			if loaded.Trusted != nil {
-				s.cur.Trusted = loaded.Trusted
-			}
-			if loaded.MaxSpoolBytes > 0 {
-				s.cur.MaxSpoolBytes = loaded.MaxSpoolBytes
-			}
 			if loaded.MinFreeBytes > 0 {
 				s.cur.MinFreeBytes = loaded.MinFreeBytes
 			}
+			if loaded.Apps != nil {
+				for appID, appCfg := range loaded.Apps {
+					if appCfg.Trusted == nil {
+						appCfg.Trusted = map[string]TrustedDevice{}
+					}
+					s.cur.Apps[appID] = appCfg
+				}
+			}
 		}
 	} else {
-		// First boot: persist the generated random alias so it stays consistent.
 		_ = s.saveLocked()
 	}
 
 	return s, nil
-}
-
-func isAllowedAutoOff(sec int) bool {
-	return sec == 180 || sec == 300 || sec == 600
 }
 
 func sanitizeAlias(a string) string {
@@ -103,42 +98,64 @@ func sanitizeAlias(a string) string {
 	return a
 }
 
-// Snapshot returns a copy of current settings.
+// Snapshot returns a copy of global settings.
 func (s *SettingsStore) Snapshot() Settings {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cp := s.cur
-	cp.Trusted = make(map[string]TrustedDevice, len(s.cur.Trusted))
-	for k, v := range s.cur.Trusted {
-		cp.Trusted[k] = v
+	return s.snapshotLocked()
+}
+
+func (s *SettingsStore) snapshotLocked() Settings {
+	cp := Settings{
+		Alias:        s.cur.Alias,
+		MinFreeBytes: s.cur.MinFreeBytes,
+		Apps:         make(map[string]AppSettings, len(s.cur.Apps)),
+	}
+	for appID, appCfg := range s.cur.Apps {
+		trCopy := make(map[string]TrustedDevice, len(appCfg.Trusted))
+		for fp, td := range appCfg.Trusted {
+			trCopy[fp] = td
+		}
+		cp.Apps[appID] = AppSettings{
+			AutoAcceptTrusted: appCfg.AutoAcceptTrusted,
+			Trusted:           trCopy,
+		}
 	}
 	return cp
 }
 
-// Update modifies settings fields if non-nil and persists atomically.
-func (s *SettingsStore) Update(alias *string, autoOffSec *int, autoAcceptTrusted *bool) (Settings, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if alias != nil {
-		s.cur.Alias = sanitizeAlias(*alias)
+// AppSnapshot returns the isolated trust settings and sorted trusted devices for one AppID.
+func (s *SettingsStore) AppSnapshot(appID string) (bool, []TrustedDevice) {
+	s.mu.RLock()
+	appCfg, ok := s.cur.Apps[appID]
+	if !ok {
+		s.mu.RUnlock()
+		return false, []TrustedDevice{}
 	}
-	if autoOffSec != nil {
-		if !isAllowedAutoOff(*autoOffSec) {
-			return s.cur, fmt.Errorf("autoOffSec must be 180, 300, or 600")
-		}
-		s.cur.AutoOffSec = *autoOffSec
+	list := make([]TrustedDevice, 0, len(appCfg.Trusted))
+	for _, td := range appCfg.Trusted {
+		list = append(list, td)
 	}
-	if autoAcceptTrusted != nil {
-		s.cur.AutoAcceptTrusted = *autoAcceptTrusted
-	}
-	if err := s.saveLocked(); err != nil {
-		return s.cur, err
-	}
-	return s.snapshotLocked(), nil
+	autoAcc := appCfg.AutoAcceptTrusted
+	s.mu.RUnlock()
+
+	sort.Slice(list, func(i, j int) bool { return list[i].AddedAt > list[j].AddedAt })
+	return autoAcc, list
 }
 
-// RegenerateAlias assigns a new random LocalSend-style name (different from the current one).
-func (s *SettingsStore) RegenerateAlias() (Settings, error) {
+// SetAlias updates the car's global LocalSend alias (callable by any app).
+func (s *SettingsStore) SetAlias(alias string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cur.Alias = sanitizeAlias(alias)
+	if err := s.saveLocked(); err != nil {
+		return s.cur.Alias, err
+	}
+	return s.cur.Alias, nil
+}
+
+// RegenerateAlias assigns a new random LocalSend-style car name (different from the current one).
+func (s *SettingsStore) RegenerateAlias() (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := s.cur.Alias
@@ -148,72 +165,93 @@ func (s *SettingsStore) RegenerateAlias() (Settings, error) {
 	}
 	s.cur.Alias = next
 	if err := s.saveLocked(); err != nil {
-		return s.cur, err
+		return s.cur.Alias, err
 	}
-	return s.snapshotLocked(), nil
+	return s.cur.Alias, nil
 }
 
-// TrustDevice records a peer fingerprint as trusted.
-func (s *SettingsStore) TrustDevice(fingerprint, alias, model string) error {
+// SetAppAutoAccept updates AutoAcceptTrusted strictly for the given AppID.
+func (s *SettingsStore) SetAppAutoAccept(appID string, enabled bool) error {
+	if strings.TrimSpace(appID) == "" {
+		return fmt.Errorf("missing app identity")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	appCfg := s.cur.Apps[appID]
+	if appCfg.Trusted == nil {
+		appCfg.Trusted = map[string]TrustedDevice{}
+	}
+	appCfg.AutoAcceptTrusted = enabled
+	s.cur.Apps[appID] = appCfg
+	return s.saveLocked()
+}
+
+// TrustDeviceForApp records a verified TLS client certificate fingerprint as trusted strictly for appID.
+func (s *SettingsStore) TrustDeviceForApp(appID, fingerprint, alias, model string) error {
 	fp := strings.ToUpper(strings.TrimSpace(fingerprint))
-	if fp == "" {
+	if fp == "" || strings.TrimSpace(appID) == "" {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cur.Trusted == nil {
-		s.cur.Trusted = map[string]TrustedDevice{}
+	appCfg := s.cur.Apps[appID]
+	if appCfg.Trusted == nil {
+		appCfg.Trusted = map[string]TrustedDevice{}
 	}
-	s.cur.Trusted[fp] = TrustedDevice{
+	appCfg.Trusted[fp] = TrustedDevice{
 		Fingerprint: fp,
 		Alias:       strings.TrimSpace(alias),
 		DeviceModel: strings.TrimSpace(model),
 		AddedAt:     time.Now().UnixMilli(),
 	}
+	s.cur.Apps[appID] = appCfg
 	return s.saveLocked()
 }
 
-// ForgetDevice removes a trusted device by fingerprint (or all if fingerprint == "*").
-func (s *SettingsStore) ForgetDevice(fingerprint string) (Settings, error) {
+// ForgetDeviceForApp removes a trusted device fingerprint (or "*" for all) strictly from appID's trust list.
+func (s *SettingsStore) ForgetDeviceForApp(appID, fingerprint string) error {
+	if strings.TrimSpace(appID) == "" {
+		return fmt.Errorf("missing app identity")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	appCfg, ok := s.cur.Apps[appID]
+	if !ok || appCfg.Trusted == nil {
+		return nil
+	}
 	if fingerprint == "*" {
-		s.cur.Trusted = map[string]TrustedDevice{}
+		appCfg.Trusted = map[string]TrustedDevice{}
 	} else {
-		delete(s.cur.Trusted, strings.ToUpper(strings.TrimSpace(fingerprint)))
+		delete(appCfg.Trusted, strings.ToUpper(strings.TrimSpace(fingerprint)))
 	}
-	if err := s.saveLocked(); err != nil {
-		return s.cur, err
-	}
-	return s.snapshotLocked(), nil
+	s.cur.Apps[appID] = appCfg
+	return s.saveLocked()
 }
 
-// IsTrusted checks if a fingerprint is in the trusted list.
-func (s *SettingsStore) IsTrusted(fingerprint string) bool {
+// IsTrustedForApp checks if a verified fingerprint is trusted specifically by appID.
+func (s *SettingsStore) IsTrustedForApp(appID, fingerprint string) bool {
 	fp := strings.ToUpper(strings.TrimSpace(fingerprint))
-	if fp == "" {
+	if fp == "" || strings.TrimSpace(appID) == "" {
 		return false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.cur.Trusted[fp]
-	return ok
-}
-
-func (s *SettingsStore) snapshotLocked() Settings {
-	cp := s.cur
-	cp.Trusted = make(map[string]TrustedDevice, len(s.cur.Trusted))
-	for k, v := range s.cur.Trusted {
-		cp.Trusted[k] = v
+	appCfg, ok := s.cur.Apps[appID]
+	if !ok || appCfg.Trusted == nil {
+		return false
 	}
-	return cp
+	_, trusted := appCfg.Trusted[fp]
+	return trusted
 }
 
 func (s *SettingsStore) saveLocked() error {
-	data, err := json.MarshalIndent(s.cur, "", "  ")
+	raw, err := json.MarshalIndent(s.cur, "", "  ")
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	return writeFileAtomic(s.path, data, 0o600)
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, append(raw, '\n'), 0o640); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
 }

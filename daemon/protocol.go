@@ -32,18 +32,21 @@ type LSFileMeta struct {
 	FileType string `json:"fileType"`
 }
 
-// PendingIncoming describes an inbound transfer waiting for driver Accept/Decline.
+// PendingIncoming describes an inbound transfer waiting for the Receive-owner app's Accept/Decline.
 type PendingIncoming struct {
-	TransferID  string       `json:"transferId"`
-	SenderAlias string       `json:"senderAlias"`
-	SenderModel string       `json:"senderModel,omitempty"`
-	SenderIP    string       `json:"senderIp"`
-	SenderFP    string       `json:"senderFingerprint"`
-	Trusted     bool         `json:"trusted"`
-	TotalFiles  int          `json:"totalFiles"`
-	TotalBytes  int64        `json:"totalBytes"`
-	Files       []LSFileMeta `json:"files"`
-	CreatedAt   int64        `json:"createdAt"`
+	TransferID    string       `json:"transferId"`
+	SenderAlias   string       `json:"senderAlias"`
+	SenderModel   string       `json:"senderModel,omitempty"`
+	SenderIP      string       `json:"senderIp"`
+	SenderFP      string       `json:"senderFingerprint"`
+	Trusted       bool         `json:"trusted"`
+	TotalFiles    int          `json:"totalFiles"`
+	TotalBytes    int64        `json:"totalBytes"`
+	Files         []LSFileMeta `json:"files"`
+	CreatedAt     int64        `json:"createdAt"`
+	ownerClientID string
+	ownerPeer     PeerIdentity
+	destDir       string
 }
 
 // ActiveTransfer tracks live byte progress for either an incoming or outgoing transfer.
@@ -59,7 +62,8 @@ type ActiveTransfer struct {
 	Percent       int    `json:"percent"`
 	State         string `json:"state"` // "waiting", "transferring", "done", "cancelled", "error"
 	Error         string `json:"error,omitempty"`
-	ownerClientID string // internal IPC client routing for outbound completion events
+	ownerClientID string
+	ownerApp      string
 }
 
 // SendSpec identifies one local file to upload to a peer.
@@ -69,27 +73,42 @@ type SendSpec struct {
 	MimeType string
 }
 
-// ProtocolHooks receives notifications from the LocalSend server/client engine.
+// ReceivePolicy describes the active Receive Lease owner's policy when a phone posts /prepare-upload.
+type ReceivePolicy struct {
+	OwnerClientID    string
+	OwnerPeer        PeerIdentity
+	DestDir          string
+	AcceptExtensions []string // lowercase ".ext"
+	MaxFileBytes     int64
+	MaxFiles         int
+	AllowAutoAccept  bool
+}
+
+// ProtocolHooks connects ProtocolEngine events back to the coordinating Daemon.
 type ProtocolHooks struct {
-	OnStateChange    func()
-	OnTransferActive func(active bool)
-	OnTransferDone   func(tr ActiveTransfer, savedItems []SpoolItem)
+	ResolveReceivePolicy func() *ReceivePolicy
+	OnStateChange        func()
+	OnTransferActive     func(active bool)
+	OnTransferDone       func(tr ActiveTransfer, delivered []DeliveredFile)
 }
 
 type inboundBatch struct {
-	transferID  string
-	senderAlias string
-	senderFP    string
-	filesTotal  int
-	filesDone   int
-	bytesTotal  int64
-	fileBytes   map[string]int64
-	saved       []SpoolItem
+	transferID    string
+	ownerClientID string
+	ownerPeer     PeerIdentity
+	destDir       string
+	senderAlias   string
+	senderFP      string
+	filesTotal    int
+	filesDone     int
+	bytesTotal    int64
+	fileBytes     map[string]int64
+	delivered     []DeliveredFile
 }
 
 // ProtocolEngine delegates LocalSend v1/v2/v2.2/v3 server and outbound transfers
-// to localgo while enforcing BMW MGU's on-demand lifecycle, verified-cert trust,
-// and capped inbox spooling.
+// to localgo while enforcing exclusive per-app Receive Leases, per-app verified-cert
+// trust, and direct atomic delivery into the receiving app's OAP data directory.
 type ProtocolEngine struct {
 	mu          sync.Mutex
 	identity    *Identity
@@ -103,11 +122,12 @@ type ProtocolEngine struct {
 	serverCfg    *lgconfig.Config
 	serverCancel context.CancelFunc
 	serverDone   chan struct{}
-	eventUnsub   func()
+	eventsStop   chan struct{}
 	serving      bool
+	deviceModel  string
 
 	pending        *PendingIncoming
-	pendingVerFP   string // verified TLS client cert FP for current pending transfer
+	pendingVerFP   string
 	inbound        *inboundBatch
 	activeTr       *ActiveTransfer
 	outCancel      context.CancelFunc
@@ -117,10 +137,11 @@ type ProtocolEngine struct {
 // NewProtocolEngine creates the localgo-backed protocol engine.
 func NewProtocolEngine(identity *Identity, settings *SettingsStore, storage *Storage, hooks ProtocolHooks) *ProtocolEngine {
 	return &ProtocolEngine{
-		identity: identity,
-		settings: settings,
-		storage:  storage,
-		hooks:    hooks,
+		identity:    identity,
+		settings:    settings,
+		storage:     storage,
+		hooks:       hooks,
+		deviceModel: "BMW iDrive",
 	}
 }
 
@@ -147,12 +168,32 @@ func (p *ProtocolEngine) UpdateAlias(alias string) {
 	p.mu.Unlock()
 }
 
+// UpdateDeviceModel updates the running localgo server's announced deviceModel (e.g. "BMW · LocalSend").
+func (p *ProtocolEngine) UpdateDeviceModel(model string) {
+	clean := strings.TrimSpace(model)
+	if clean == "" {
+		clean = "BMW iDrive"
+	}
+	p.mu.Lock()
+	p.deviceModel = clean
+	if p.serverCfg != nil {
+		m := clean
+		p.serverCfg.DeviceModel = &m
+	}
+	p.mu.Unlock()
+}
+
 func (p *ProtocolEngine) buildLocalgoConfig(bindIP string, port int) *lgconfig.Config {
+	p.mu.Lock()
+	modelName := p.deviceModel
+	p.mu.Unlock()
+	return p.buildLocalgoConfigWithModel(bindIP, port, modelName)
+}
+
+func (p *ProtocolEngine) buildLocalgoConfigWithModel(bindIP string, port int, modelName string) *lgconfig.Config {
 	cfg := p.settings.Snapshot()
-	modelName := "BMW iDrive"
-	maxTotal := p.storage.RemainingQuotaBytes()
-	if maxTotal <= 0 {
-		maxTotal = cfg.MaxSpoolBytes
+	if modelName == "" {
+		modelName = "BMW iDrive"
 	}
 	return &lgconfig.Config{
 		Alias:               cfg.Alias,
@@ -164,12 +205,12 @@ func (p *ProtocolEngine) buildLocalgoConfig(bindIP string, port int) *lgconfig.C
 		HttpsEnabled:        true,
 		SecurityContext:     p.identity.SecurityContext(),
 		DownloadDir:         p.storage.IncomingTmpDir(),
-		AutoAccept:          false, // Routed through PendingRegistry for verified-cert check + iDrive prompt
-		NoClipboard:         true,  // Headless car unit: save text transfers as files
+		AutoAccept:          false,
+		NoClipboard:         true,
 		Quiet:               true,
 		HistoryFile:         lghistory.DisabledSentinel,
 		FileConflictResolve: "rename",
-		MaxTotalSize:        maxTotal,
+		MaxTotalSize:        int64(maxSendBatchFiles) * DefaultMaxFileBytes,
 		Concurrency:         2,
 	}
 }
@@ -197,9 +238,9 @@ func (p *ProtocolEngine) startServer(bindHost string, port int, customLn net.Lis
 		return actual, nil
 	}
 	p.storage.CleanIncomingTmp()
-	lcfg := p.buildLocalgoConfig(bindHost, port)
+	lcfg := p.buildLocalgoConfigWithModel(bindHost, port, p.deviceModel)
 	broker := lgevents.NewBroker()
-	subCh, unsub := broker.Subscribe()
+	subCh, _ := broker.Subscribe()
 
 	srv := lgserver.NewServer(lcfg, lglogging.NewQuiet())
 	srv.SetEventBroker(broker)
@@ -212,16 +253,17 @@ func (p *ProtocolEngine) startServer(bindHost string, port int, customLn net.Lis
 	readyCh := make(chan struct{}, 1)
 	errCh := make(chan error, 1)
 	doneCh := make(chan struct{})
+	eventsStop := make(chan struct{})
 
 	p.server = srv
 	p.serverCfg = lcfg
 	p.serverCancel = srvCancel
 	p.serverDone = doneCh
-	p.eventUnsub = unsub
+	p.eventsStop = eventsStop
 	p.serving = true
 	p.mu.Unlock()
 
-	go p.consumeEvents(subCh)
+	go p.consumeEvents(subCh, eventsStop)
 	go func() {
 		defer close(doneCh)
 		if err := srv.Start(srvCtx, readyCh); err != nil {
@@ -250,13 +292,13 @@ func (p *ProtocolEngine) StopServer() {
 	srv := p.server
 	cancel := p.serverCancel
 	done := p.serverDone
-	unsub := p.eventUnsub
+	eventsStop := p.eventsStop
 	outCancel := p.outCancel
 	p.server = nil
 	p.serverCfg = nil
 	p.serverCancel = nil
 	p.serverDone = nil
-	p.eventUnsub = nil
+	p.eventsStop = nil
 	p.serving = false
 	p.pending = nil
 	p.pendingVerFP = ""
@@ -285,8 +327,8 @@ func (p *ProtocolEngine) StopServer() {
 		case <-time.After(3 * time.Second):
 		}
 	}
-	if unsub != nil {
-		unsub()
+	if eventsStop != nil {
+		close(eventsStop)
 	}
 	p.storage.CleanIncomingTmp()
 }
@@ -309,46 +351,125 @@ func (p *ProtocolEngine) SnapshotStatus() (*PendingIncoming, *ActiveTransfer) {
 	return pend, tr
 }
 
+// AbortPendingForOwner declines any unanswered incoming prompt owned by ownerClientID (or any if ownerClientID == "").
+func (p *ProtocolEngine) AbortPendingForOwner(ownerClientID string) bool {
+	p.mu.Lock()
+	srv := p.server
+	pend := p.pending
+	if pend == nil || (ownerClientID != "" && pend.ownerClientID != ownerClientID) {
+		p.mu.Unlock()
+		return false
+	}
+	p.pending = nil
+	p.pendingVerFP = ""
+	p.mu.Unlock()
+
+	if srv != nil {
+		if reg := srv.PendingRegistry(); reg != nil {
+			reg.Decide(pend.TransferID, false)
+		}
+	}
+	return true
+}
+
+// AbortClientTransfers aborts any pending prompt or active inbound/outbound transfer belonging to clientID.
+func (p *ProtocolEngine) AbortClientTransfers(clientID string) {
+	if clientID == "" {
+		return
+	}
+	p.mu.Lock()
+	srv := p.server
+	var pendID string
+	if p.pending != nil && p.pending.ownerClientID == clientID {
+		pendID = p.pending.TransferID
+		p.pending = nil
+		p.pendingVerFP = ""
+	}
+	var outCancel context.CancelFunc
+	clearedInbound := false
+	if p.activeTr != nil && p.activeTr.ownerClientID == clientID {
+		if p.activeTr.Direction == "out" {
+			outCancel = p.outCancel
+			p.activeTr.State = "cancelled"
+		} else {
+			p.inbound = nil
+			p.activeTr = nil
+			clearedInbound = true
+		}
+	}
+	p.mu.Unlock()
+
+	if outCancel != nil {
+		outCancel()
+	}
+	if srv != nil && pendID != "" {
+		if reg := srv.PendingRegistry(); reg != nil {
+			reg.Decide(pendID, false)
+		}
+	}
+	if clearedInbound {
+		p.storage.CleanIncomingTmp()
+		p.notifyTransferActive(false)
+	}
+}
+
 // RespondIncoming accepts or declines a waiting incoming transfer prompt.
-func (p *ProtocolEngine) RespondIncoming(transferID string, accept bool) error {
+// Returns (statusCode, error); statusCode is 403 if the caller does not own the active receive session.
+func (p *ProtocolEngine) RespondIncoming(callerClientID, transferID string, accept bool) (int, error) {
 	p.mu.Lock()
 	srv := p.server
 	pend := p.pending
 	verFP := p.pendingVerFP
 	if srv == nil || pend == nil {
 		p.mu.Unlock()
-		return fmt.Errorf("no pending transfer")
+		return 400, fmt.Errorf("no pending transfer")
+	}
+	if pend.ownerClientID != "" && pend.ownerClientID != callerClientID {
+		p.mu.Unlock()
+		return 403, fmt.Errorf("not owner of active receive session")
 	}
 	if transferID != "" && transferID != pend.TransferID {
 		p.mu.Unlock()
-		return fmt.Errorf("transfer prompt expired")
+		return 400, fmt.Errorf("transfer prompt expired")
+	}
+	if accept && p.activeTr != nil {
+		p.mu.Unlock()
+		return 409, fmt.Errorf("another transfer is currently in progress")
 	}
 	id := pend.TransferID
+	ownerClientID := pend.ownerClientID
+	ownerPeer := pend.ownerPeer
+	destDir := pend.destDir
 	if accept {
 		p.inbound = &inboundBatch{
-			transferID:  id,
-			senderAlias: pend.SenderAlias,
-			senderFP:    firstNonEmpty(verFP, pend.SenderFP),
-			filesTotal:  pend.TotalFiles,
-			bytesTotal:  pend.TotalBytes,
-			fileBytes:   map[string]int64{},
+			transferID:    id,
+			ownerClientID: ownerClientID,
+			ownerPeer:     ownerPeer,
+			destDir:       destDir,
+			senderAlias:   pend.SenderAlias,
+			senderFP:      firstNonEmpty(verFP, pend.SenderFP),
+			filesTotal:    pend.TotalFiles,
+			bytesTotal:    pend.TotalBytes,
+			fileBytes:     map[string]int64{},
 		}
 		p.activeTr = &ActiveTransfer{
-			TransferID: id,
-			Direction:  "in",
-			PeerAlias:  pend.SenderAlias,
-			FilesTotal: pend.TotalFiles,
-			BytesTotal: pend.TotalBytes,
-			State:      "transferring",
+			TransferID:    id,
+			Direction:     "in",
+			PeerAlias:     pend.SenderAlias,
+			FilesTotal:    pend.TotalFiles,
+			BytesTotal:    pend.TotalBytes,
+			State:         "transferring",
+			ownerClientID: ownerClientID,
+			ownerApp:      ownerPeer.AppID,
 		}
 	}
 	p.pending = nil
 	p.pendingVerFP = ""
 	p.mu.Unlock()
 
-	if accept && verFP != "" {
-		// Record verified TLS client certificate fingerprint so Auto-Accept Trusted can trust this peer later.
-		_ = p.settings.TrustDevice(verFP, pend.SenderAlias, pend.SenderModel)
+	if accept && verFP != "" && ownerPeer.AppID != "" {
+		// Record verified TLS client certificate fingerprint strictly for this receiving app!
+		_ = p.settings.TrustDeviceForApp(ownerPeer.AppID, verFP, pend.SenderAlias, pend.SenderModel)
 	}
 	if accept {
 		p.notifyTransferActive(true)
@@ -356,39 +477,85 @@ func (p *ProtocolEngine) RespondIncoming(transferID string, accept bool) error {
 	if reg := srv.PendingRegistry(); reg != nil {
 		if !reg.Decide(id, accept) {
 			p.clearInboundIfMatching(id)
-			return fmt.Errorf("transfer prompt expired")
+			return 400, fmt.Errorf("transfer prompt expired")
 		}
 	}
 	p.notifyState()
-	return nil
+	return 0, nil
 }
 
-// CancelActiveTransfer aborts the active outbound upload or rejects a pending inbound prompt.
-func (p *ProtocolEngine) CancelActiveTransfer() {
+// CancelTransferForClient aborts the caller's active transfer or declines the caller's pending prompt.
+// Returns (403, err) if another app owns the active transfer/prompt.
+func (p *ProtocolEngine) CancelTransferForClient(callerClientID string) (int, error) {
 	p.mu.Lock()
-	outCancel := p.outCancel
 	srv := p.server
-	pend := p.pending
-	p.pending = nil
-	p.pendingVerFP = ""
 	if p.activeTr != nil {
-		p.activeTr.State = "cancelled"
-	}
-	p.mu.Unlock()
-
-	if outCancel != nil {
-		outCancel()
-	}
-	if srv != nil && pend != nil {
-		if reg := srv.PendingRegistry(); reg != nil {
-			reg.Decide(pend.TransferID, false)
+		if p.activeTr.ownerClientID != "" && p.activeTr.ownerClientID != callerClientID {
+			p.mu.Unlock()
+			return 403, fmt.Errorf("cannot cancel another app's transfer")
 		}
+		if p.activeTr.Direction == "out" {
+			outCancel := p.outCancel
+			p.activeTr.State = "cancelled"
+			p.mu.Unlock()
+			if outCancel != nil {
+				outCancel()
+			}
+			p.notifyState()
+			return 0, nil
+		}
+		// Active inbound transfer owned by caller: discard inbound state & emit cancelled completion.
+		cancelledTr := *p.activeTr
+		cancelledTr.State = "cancelled"
+		cancelledTr.Error = "Transfer cancelled"
+		p.inbound = nil
+		p.activeTr = nil
+		p.mu.Unlock()
+
+		p.storage.CleanIncomingTmp()
+		p.notifyTransferActive(false)
+		if p.hooks.OnTransferDone != nil {
+			p.hooks.OnTransferDone(cancelledTr, nil)
+		} else {
+			p.notifyState()
+		}
+		return 0, nil
 	}
-	p.notifyState()
+
+	if p.pending != nil {
+		if p.pending.ownerClientID != "" && p.pending.ownerClientID != callerClientID {
+			p.mu.Unlock()
+			return 403, fmt.Errorf("cannot cancel another app's transfer")
+		}
+		pendID := p.pending.TransferID
+		p.pending = nil
+		p.pendingVerFP = ""
+		p.mu.Unlock()
+		if srv != nil {
+			if reg := srv.PendingRegistry(); reg != nil {
+				reg.Decide(pendID, false)
+			}
+		}
+		p.notifyState()
+		return 0, nil
+	}
+
+	p.mu.Unlock()
+	return 0, nil
 }
 
-func (p *ProtocolEngine) consumeEvents(ch <-chan lgevents.Event) {
-	for ev := range ch {
+func (p *ProtocolEngine) consumeEvents(ch <-chan lgevents.Event, stopCh <-chan struct{}) {
+	for {
+		var ev lgevents.Event
+		var ok bool
+		select {
+		case <-stopCh:
+			return
+		case ev, ok = <-ch:
+			if !ok {
+				return
+			}
+		}
 		switch ev.Type {
 		case lgevents.TypeDeviceDiscovered:
 			if dev, ok := ev.Data.(*lgmodel.Device); ok {
@@ -423,19 +590,23 @@ func (p *ProtocolEngine) consumeEvents(ch <-chan lgevents.Event) {
 	}
 }
 
-func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
-	var totalBytes int64
-	files := make([]LSFileMeta, 0, len(pt.Files))
-	for _, f := range pt.Files {
-		totalBytes += f.Size
-		files = append(files, LSFileMeta{
-			ID:       f.ID,
-			FileName: f.Name,
-			Size:     f.Size,
-			FileType: f.Type,
-		})
+func fileExtensionAllowed(fileName string, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
 	}
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(fileName)))
+	if ext == "" {
+		return false
+	}
+	for _, a := range allowed {
+		if ext == a {
+			return true
+		}
+	}
+	return false
+}
 
+func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 	p.mu.Lock()
 	srv := p.server
 	p.mu.Unlock()
@@ -447,8 +618,48 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 		return
 	}
 
-	// Enforce our capped spool budget before prompting the driver.
-	if err := p.storage.CheckSpace(totalBytes); err != nil {
+	// Strictly require an active (non-draining) Receive Lease!
+	var policy *ReceivePolicy
+	if p.hooks.ResolveReceivePolicy != nil {
+		policy = p.hooks.ResolveReceivePolicy()
+	}
+	if policy == nil || policy.OwnerClientID == "" || policy.DestDir == "" {
+		reg.Decide(pt.ID, false)
+		return
+	}
+
+	maxFiles := policy.MaxFiles
+	if maxFiles <= 0 {
+		maxFiles = maxSendBatchFiles
+	}
+	if len(pt.Files) == 0 || len(pt.Files) > maxFiles {
+		reg.Decide(pt.ID, false)
+		return
+	}
+
+	maxFileBytes := policy.MaxFileBytes
+	if maxFileBytes <= 0 {
+		maxFileBytes = DefaultMaxFileBytes
+	}
+
+	var totalBytes int64
+	files := make([]LSFileMeta, 0, len(pt.Files))
+	for _, f := range pt.Files {
+		if f.Size < 0 || f.Size > maxFileBytes || !fileExtensionAllowed(f.Name, policy.AcceptExtensions) {
+			reg.Decide(pt.ID, false)
+			return
+		}
+		totalBytes += f.Size
+		files = append(files, LSFileMeta{
+			ID:       f.ID,
+			FileName: f.Name,
+			Size:     f.Size,
+			FileType: f.Type,
+		})
+	}
+
+	// Enforce head-unit disk free-space safety headroom before prompting or auto-accepting.
+	if err := p.storage.CheckSpace(policy.DestDir, totalBytes); err != nil {
 		reg.Decide(pt.ID, false)
 		return
 	}
@@ -457,27 +668,40 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 	reportedFP := strings.ToUpper(strings.TrimSpace(pt.SenderFingerprint))
 	effectiveFP := firstNonEmpty(verifiedFP, reportedFP)
 
-	cfg := p.settings.Snapshot()
-	// Security: Auto-Accept Trusted ONLY triggers when a verified TLS client certificate
-	// matches a previously trusted device fingerprint (never on self-reported JSON alone).
-	trustedVerified := verifiedFP != "" && p.settings.IsTrusted(verifiedFP)
-	if cfg.AutoAcceptTrusted && trustedVerified {
+	appID := policy.OwnerPeer.AppID
+	autoAccEnabled, _ := p.settings.AppSnapshot(appID)
+	// Security: Auto-Accept Trusted ONLY triggers when:
+	//  1. The active Receive Lease allows auto-accept,
+	//  2. THIS specific app has Auto-Accept Trusted enabled, and
+	//  3. A verified TLS client certificate matches a fingerprint previously trusted BY THIS APP.
+	trustedVerified := verifiedFP != "" && p.settings.IsTrustedForApp(appID, verifiedFP)
+	if policy.AllowAutoAccept && autoAccEnabled && trustedVerified {
 		p.mu.Lock()
+		if p.activeTr != nil || p.pending != nil {
+			p.mu.Unlock()
+			reg.Decide(pt.ID, false)
+			return
+		}
 		p.inbound = &inboundBatch{
-			transferID:  pt.ID,
-			senderAlias: pt.SenderAlias,
-			senderFP:    verifiedFP,
-			filesTotal:  len(files),
-			bytesTotal:  totalBytes,
-			fileBytes:   map[string]int64{},
+			transferID:    pt.ID,
+			ownerClientID: policy.OwnerClientID,
+			ownerPeer:     policy.OwnerPeer,
+			destDir:       policy.DestDir,
+			senderAlias:   pt.SenderAlias,
+			senderFP:      verifiedFP,
+			filesTotal:    len(files),
+			bytesTotal:    totalBytes,
+			fileBytes:     map[string]int64{},
 		}
 		p.activeTr = &ActiveTransfer{
-			TransferID: pt.ID,
-			Direction:  "in",
-			PeerAlias:  pt.SenderAlias,
-			FilesTotal: len(files),
-			BytesTotal: totalBytes,
-			State:      "transferring",
+			TransferID:    pt.ID,
+			Direction:     "in",
+			PeerAlias:     pt.SenderAlias,
+			FilesTotal:    len(files),
+			BytesTotal:    totalBytes,
+			State:         "transferring",
+			ownerClientID: policy.OwnerClientID,
+			ownerApp:      appID,
 		}
 		p.mu.Unlock()
 		p.notifyTransferActive(true)
@@ -487,21 +711,23 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 	}
 
 	pend := &PendingIncoming{
-		TransferID:  pt.ID,
-		SenderAlias: pt.SenderAlias,
-		SenderModel: pt.SenderModel,
-		SenderIP:    pt.SenderIP,
-		SenderFP:    effectiveFP,
-		Trusted:     trustedVerified,
-		TotalFiles:  len(files),
-		TotalBytes:  totalBytes,
-		Files:       files,
-		CreatedAt:   pt.CreatedAt,
+		TransferID:    pt.ID,
+		SenderAlias:   pt.SenderAlias,
+		SenderModel:   pt.SenderModel,
+		SenderIP:      pt.SenderIP,
+		SenderFP:      effectiveFP,
+		Trusted:       trustedVerified,
+		TotalFiles:    len(files),
+		TotalBytes:    totalBytes,
+		Files:         files,
+		CreatedAt:     pt.CreatedAt,
+		ownerClientID: policy.OwnerClientID,
+		ownerPeer:     policy.OwnerPeer,
+		destDir:       policy.DestDir,
 	}
 
 	p.mu.Lock()
-	// Fail fast if another prompt is already shown.
-	if p.pending != nil {
+	if p.pending != nil || p.activeTr != nil {
 		p.mu.Unlock()
 		reg.Decide(pt.ID, false)
 		return
@@ -560,28 +786,36 @@ func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 	fileType, _ := m["fileType"].(string)
 
 	p.mu.Lock()
-	senderFP := ""
-	if p.inbound != nil {
-		senderFP = p.inbound.senderFP
-		if senderAlias == "" {
-			senderAlias = p.inbound.senderAlias
+	if p.inbound == nil {
+		p.mu.Unlock()
+		if savedPath != "" && savedPath != "<clipboard>" {
+			_ = os.Remove(savedPath)
 		}
+		return
 	}
+	senderFP := p.inbound.senderFP
+	if senderAlias == "" {
+		senderAlias = p.inbound.senderAlias
+	}
+	destDir := p.inbound.destDir
+	ownerPeer := p.inbound.ownerPeer
+	ownerClientID := p.inbound.ownerClientID
+	transferID := p.inbound.transferID
 	p.mu.Unlock()
 
-	var item SpoolItem
-	var ingestErr error
+	var delivered DeliveredFile
+	var deliverErr error
 	if savedPath != "" && savedPath != "<clipboard>" {
-		item, ingestErr = p.storage.IngestInboxFile(savedPath, fileName, fileType, senderAlias, senderFP)
+		delivered, deliverErr = p.storage.DeliverIncomingFile(savedPath, destDir, fileName, fileType, senderAlias, senderFP, ownerPeer)
 	}
 
 	var doneTr *ActiveTransfer
-	var savedBatch []SpoolItem
+	var deliveredBatch []DeliveredFile
 
 	p.mu.Lock()
-	if p.inbound != nil {
-		if ingestErr == nil && item.ID != "" {
-			p.inbound.saved = append(p.inbound.saved, item)
+	if p.inbound != nil && p.inbound.transferID == transferID {
+		if deliverErr == nil && delivered.Path != "" {
+			p.inbound.delivered = append(p.inbound.delivered, delivered)
 		}
 		p.inbound.filesDone++
 		if p.activeTr != nil {
@@ -590,33 +824,38 @@ func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 		}
 		if p.inbound.filesDone >= p.inbound.filesTotal || p.inbound.filesTotal <= 1 {
 			tr := ActiveTransfer{
-				TransferID:  p.inbound.transferID,
-				Direction:   "in",
-				PeerAlias:   senderAlias,
-				CurrentFile: fileName,
-				FilesDone:   p.inbound.filesDone,
-				FilesTotal:  p.inbound.filesTotal,
-				BytesDone:   p.inbound.bytesTotal,
-				BytesTotal:  p.inbound.bytesTotal,
-				Percent:     100,
-				State:       "done",
+				TransferID:    transferID,
+				Direction:     "in",
+				PeerAlias:     senderAlias,
+				CurrentFile:   fileName,
+				FilesDone:     p.inbound.filesDone,
+				FilesTotal:    p.inbound.filesTotal,
+				BytesDone:     p.inbound.bytesTotal,
+				BytesTotal:    p.inbound.bytesTotal,
+				Percent:       100,
+				State:         "done",
+				ownerClientID: ownerClientID,
+				ownerApp:      ownerPeer.AppID,
 			}
-			if ingestErr != nil {
+			if deliverErr != nil {
 				tr.State = "error"
-				tr.Error = ingestErr.Error()
+				tr.Error = deliverErr.Error()
 			}
 			doneTr = &tr
-			savedBatch = append([]SpoolItem(nil), p.inbound.saved...)
+			deliveredBatch = append([]DeliveredFile(nil), p.inbound.delivered...)
 			p.inbound = nil
 			p.activeTr = nil
 		}
+	} else if deliverErr == nil && delivered.Path != "" {
+		// Inbound batch was cancelled while this file was finishing delivery — clean up.
+		_ = os.Remove(delivered.Path)
 	}
 	p.mu.Unlock()
 
 	if doneTr != nil {
 		p.notifyTransferActive(false)
 		if p.hooks.OnTransferDone != nil {
-			p.hooks.OnTransferDone(*doneTr, savedBatch)
+			p.hooks.OnTransferDone(*doneTr, deliveredBatch)
 		}
 	} else {
 		p.notifyState()
@@ -653,26 +892,30 @@ func (p *ProtocolEngine) clearInboundIfMatching(id string) {
 
 // SendFiles sends one or more local files to a discovered peer using localgo's SendToDevice
 // (full LocalSend v2.2 mTLS client cert, fingerprint pinning, SHA-256 verification, retries, and /cancel).
-// Optional ownerClientID scopes outbound transfer_done events to the initiating IPC client.
 func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []SendSpec, ownerClientID ...string) (ActiveTransfer, error) {
 	ownerID := ""
 	if len(ownerClientID) > 0 {
 		ownerID = ownerClientID[0]
 	}
-	return p.sendFilesInternal(ctx, peer, specs, ownerID, nil)
+	return p.sendFilesInternal(ctx, peer, specs, ownerID, "", nil)
 }
 
-func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, specs []SendSpec, ownerID string, onArmed chan<- error) (ActiveTransfer, error) {
-	signalArmed := func(err error) {
+type armResult struct {
+	status int
+	err    error
+}
+
+func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, specs []SendSpec, ownerID, ownerApp string, onArmed chan<- armResult) (ActiveTransfer, error) {
+	signalArmed := func(status int, err error) {
 		if onArmed != nil {
-			onArmed <- err
+			onArmed <- armResult{status: status, err: err}
 			onArmed = nil
 		}
 	}
 
 	if len(specs) == 0 {
 		err := fmt.Errorf("no files selected")
-		signalArmed(err)
+		signalArmed(400, err)
 		return ActiveTransfer{}, err
 	}
 
@@ -686,7 +929,7 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 		info, err := os.Stat(sp.Path)
 		if err != nil {
 			wrapped := fmt.Errorf("cannot read %s: %w", sp.FileName, err)
-			signalArmed(wrapped)
+			signalArmed(400, wrapped)
 			return ActiveTransfer{}, wrapped
 		}
 		totalBytes += info.Size()
@@ -703,8 +946,8 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 	if p.activeTr != nil {
 		p.mu.Unlock()
 		cancel()
-		err := fmt.Errorf("another transfer is already in progress")
-		signalArmed(err)
+		err := fmt.Errorf("another transfer is currently in progress")
+		signalArmed(409, err)
 		return ActiveTransfer{}, err
 	}
 	dialFn := p.dialContext
@@ -717,6 +960,7 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 		BytesTotal:    totalBytes,
 		State:         "waiting",
 		ownerClientID: ownerID,
+		ownerApp:      ownerApp,
 	}
 	p.activeTr = tr
 	p.outCancel = cancel
@@ -724,7 +968,7 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 
 	p.notifyTransferActive(true)
 	p.notifyState()
-	signalArmed(nil)
+	signalArmed(0, nil)
 
 	var cleanupOnce sync.Once
 	clearActive := func() {
@@ -807,6 +1051,7 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 		FilesTotal:    len(specs),
 		BytesTotal:    totalBytes,
 		ownerClientID: ownerID,
+		ownerApp:      ownerApp,
 	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || sendCtx.Err() != nil {
@@ -816,8 +1061,6 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 			finalTr.State = "error"
 			finalTr.Error = friendlySendError(err)
 		}
-		// Clear activeTr BEFORE invoking OnTransferDone so no stale "waiting"/"transferring"
-		// state snapshot can ever be broadcast after transfer_done!
 		clearActive()
 		if p.hooks.OnTransferDone != nil {
 			p.hooks.OnTransferDone(finalTr, nil)

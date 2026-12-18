@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -16,61 +15,81 @@ import (
 	"time"
 )
 
-const DaemonVersion = "0.2.0"
+const DaemonVersion = "0.2.2"
 
-// Daemon coordinates on-demand LocalSend sessions, firewall rules, storage, and Unix socket IPC.
+// ReceiveLease represents the single exclusive Receive session owned by one IPC client.
+type ReceiveLease struct {
+	LeaseID          string
+	OwnerClientID    string
+	OwnerPeer        PeerIdentity
+	AppName          string
+	DestDir          string
+	DestSubdir       string
+	AcceptExtensions []string
+	MaxFileBytes     int64
+	MaxFiles         int
+	AllowAutoAccept  bool
+	ExpiresAt        time.Time
+	Draining         bool // active transfer finishing in background; rejects new incoming uploads
+	timer            *time.Timer
+}
+
+// Daemon coordinates on-demand LocalSend sessions, firewall rules, per-app receive leases, and Unix socket IPC.
 type Daemon struct {
-	mu           sync.Mutex
-	iface        string
-	port         int
-	actualPort   int
-	localIP      string
-	idleExitDur  time.Duration
-	identity     *Identity
-	settings     *SettingsStore
-	storage      *Storage
-	firewall     Firewall
-	resolver     *PeerResolver
-	discovery    *Discovery
-	proto        *ProtocolEngine
-	onIdleExit   func()
+	mu          sync.Mutex
+	iface       string
+	port        int
+	actualPort  int
+	localIP     string
+	idleExitDur time.Duration
+	identity    *Identity
+	settings    *SettingsStore
+	storage     *Storage
+	firewall    Firewall
+	resolver    *PeerResolver
+	discovery   *Discovery
+	proto       *ProtocolEngine
+	onIdleExit  func()
 
 	// Session state (strictly on-demand; off by default)
-	sharingActive  bool
-	windowActive   bool // explicit timed Receive/Discover window
-	sharingUntil   time.Time
-	transferActive bool
-	oneshotLeases  map[string]struct{}
-	sessionCancel  context.CancelFunc
+	sharingActive   bool
+	transferActive  bool
+	receiveLease    *ReceiveLease
+	discoveryLeases map[string]*time.Timer // leaseID -> expiry timer
 
 	// IPC state
-	clients   map[*ipcClient]struct{}
-	idleTimer *time.Timer
-	stopped   bool
-	// Optional test seam: override listener factory for in-memory net.Pipe tests.
+	clients     map[*ipcClient]struct{}
+	idleTimer   *time.Timer
+	stopped     bool
 	listenTCPFn func(bindIP net.IP, port int) (net.Listener, int, error)
 }
 
 type ipcClient struct {
-	id        string
-	conn      net.Conn
-	peer      PeerIdentity
-	sendCh    chan []byte
-	doneCh    chan struct{}
-	closeOnce sync.Once
-	leases    map[string]struct{}
-	subscribe bool
+	id          string
+	conn        net.Conn
+	peer        PeerIdentity
+	connectedAt int64
+	sendCh      chan []byte
+	doneCh      chan struct{}
+	closeOnce   sync.Once
+	leases      map[string]struct{} // discovery/send lease IDs held by this client
+	subscribe   bool
 }
 
-// DaemonState is the full state snapshot pushed to connected OAP apps.
+// DaemonState is the per-client projected state snapshot pushed to a connected OAP app.
+// Private transfer details and pending prompts are ONLY populated for their owning client.
 type DaemonState struct {
 	Version           string           `json:"version"`
 	ProtocolVersion   string           `json:"protocolVersion"`
 	Alias             string           `json:"alias"`
 	Fingerprint       string           `json:"fingerprint"`
 	Active            bool             `json:"active"`
+	Discovering       bool             `json:"discovering"`
+	Receiving         bool             `json:"receiving"`
+	Draining          bool             `json:"draining"`
+	ReceiveOwner      string           `json:"receiveOwner"` // "self", "other", or "none"
+	Busy              bool             `json:"busy"`         // true when another client is actively transmitting
 	RemainingSec      int              `json:"remainingSec"`
-	AutoOffSec        int              `json:"autoOffSec"`
 	AutoAcceptTrusted bool             `json:"autoAcceptTrusted"`
 	LocalIP           string           `json:"localIp,omitempty"`
 	Port              int              `json:"port"`
@@ -78,8 +97,48 @@ type DaemonState struct {
 	PendingIncoming   *PendingIncoming `json:"pendingIncoming,omitempty"`
 	ActiveTransfer    *ActiveTransfer  `json:"activeTransfer,omitempty"`
 	Trusted           []TrustedDevice  `json:"trusted"`
-	Storage           StorageStats     `json:"storage"`
-	USBDrives         []USBDrive       `json:"usbDrives"`
+}
+
+// DebugReceiveInfo summarizes the active Receive Lease for the standalone LocalSend Diagnostics screen.
+type DebugReceiveInfo struct {
+	OwnerApp     string `json:"ownerApp"`
+	OwnerUID     int    `json:"ownerUid"`
+	AppName      string `json:"appName,omitempty"`
+	State        string `json:"state"` // "idle", "transferring", or "draining"
+	RemainingSec int    `json:"remainingSec"`
+	DestSubdir   string `json:"destSubdir"`
+}
+
+// DebugTransferInfo summarizes an active transfer without exposing other apps' private filenames.
+type DebugTransferInfo struct {
+	OwnerApp   string `json:"ownerApp"`
+	Direction  string `json:"direction"`
+	State      string `json:"state"`
+	PeerAlias  string `json:"peerAlias,omitempty"`
+	FilesDone  int    `json:"filesDone"`
+	FilesTotal int    `json:"filesTotal"`
+	Percent    int    `json:"percent"`
+}
+
+// DebugClientInfo summarizes one connected Unix socket client for Diagnostics.
+type DebugClientInfo struct {
+	AppID           string `json:"appId"`
+	UID             int    `json:"uid"`
+	PID             int    `json:"pid"`
+	DiscoveryLeases int    `json:"discoveryLeases"`
+	OwnsReceive     bool   `json:"ownsReceive"`
+}
+
+// DebugSnapshot is returned ONLY to the standalone localsend app (or root) via debug_status.
+type DebugSnapshot struct {
+	SharingActive      bool               `json:"sharingActive"`
+	LocalIP            string             `json:"localIp,omitempty"`
+	Port               int                `json:"port"`
+	PeerCount          int                `json:"peerCount"`
+	DiscoveryLeaseCnt  int                `json:"discoveryLeaseCount"`
+	ReceiveLease       *DebugReceiveInfo  `json:"receiveLease,omitempty"`
+	ActiveTransfer     *DebugTransferInfo `json:"activeTransfer,omitempty"`
+	ConnectedClients   []DebugClientInfo  `json:"connectedClients"`
 }
 
 // IPCFileSpec describes one file entry in a multi-file send_multiple_files request.
@@ -93,65 +152,80 @@ const maxSendBatchFiles = 64
 
 // IPCRequest is one newline-delimited JSON command from an OAP app.
 type IPCRequest struct {
-	RID         string        `json:"rid,omitempty"`
-	Op          string        `json:"op"`
-	DurationSec int           `json:"durationSec,omitempty"`
-	Mode        string        `json:"mode,omitempty"` // "window" (default) or "oneshot"
-	TransferID  string        `json:"transferId,omitempty"`
-	Accept      bool          `json:"accept,omitempty"`
-	PeerID      string        `json:"peerId,omitempty"`
-	Path        string        `json:"path,omitempty"`
-	Title       string        `json:"title,omitempty"`
-	MimeType    string        `json:"mimeType,omitempty"`
-	Files       []IPCFileSpec `json:"files,omitempty"`
-	FileID      string        `json:"fileId,omitempty"`
-	Drive       string `json:"drive,omitempty"`
-	RelPath     string `json:"relPath,omitempty"`
-	Ext         string `json:"ext,omitempty"`
-	DestRelPath string `json:"destRelPath,omitempty"`
-	RemoveAfter bool   `json:"removeAfter,omitempty"`
-	Bucket      string `json:"bucket,omitempty"`
-	Fingerprint string `json:"fingerprint,omitempty"`
-	Alias       *string `json:"alias,omitempty"`
-	AutoOffSec  *int    `json:"autoOffSec,omitempty"`
-	AutoAccept  *bool   `json:"autoAcceptTrusted,omitempty"`
+	RID              string        `json:"rid,omitempty"`
+	Op               string        `json:"op"`
+	DurationSec      int           `json:"durationSec,omitempty"`
+	IfIdle           bool          `json:"ifIdle,omitempty"`
+	DestSubdir       string        `json:"destSubdir,omitempty"`
+	AppName          string        `json:"appName,omitempty"`
+	AcceptExtensions []string      `json:"acceptExtensions,omitempty"`
+	MaxFileBytes     int64         `json:"maxFileBytes,omitempty"`
+	MaxFiles         int           `json:"maxFiles,omitempty"`
+	AllowAutoAccept  *bool         `json:"allowAutoAccept,omitempty"`
+	TransferID       string        `json:"transferId,omitempty"`
+	Accept           bool          `json:"accept,omitempty"`
+	PeerID           string        `json:"peerId,omitempty"`
+	Path             string        `json:"path,omitempty"`
+	Title            string        `json:"title,omitempty"`
+	MimeType         string        `json:"mimeType,omitempty"`
+	Files            []IPCFileSpec `json:"files,omitempty"`
+	Fingerprint      string        `json:"fingerprint,omitempty"`
+	Alias            *string       `json:"alias,omitempty"`
+	AutoAccept       *bool         `json:"autoAcceptTrusted,omitempty"`
 }
 
 // IPCResponse is one newline-delimited JSON reply or push event sent back to a client.
 type IPCResponse struct {
-	RID       string       `json:"rid,omitempty"`
-	Type      string       `json:"type,omitempty"` // "reply", "state", "transfer_done"
-	OK        bool         `json:"ok"`
-	Error     string       `json:"error,omitempty"`
-	Version   string       `json:"version,omitempty"`
-	State     *DaemonState `json:"state,omitempty"`
-	Item      *SpoolItem   `json:"item,omitempty"`
-	Items     []SpoolItem  `json:"items,omitempty"`
-	USBDrives []USBDrive   `json:"usbDrives,omitempty"`
-	Entries   []USBEntry   `json:"entries,omitempty"`
-	Transfer  *ActiveTransfer `json:"transfer,omitempty"`
-	DestPath  string       `json:"destPath,omitempty"`
+	RID      string          `json:"rid,omitempty"`
+	Type     string          `json:"type,omitempty"` // "reply", "state", "transfer_done", "receive_revoked"
+	OK       bool            `json:"ok"`
+	Status   int             `json:"status,omitempty"` // 403, 409, 400 on error
+	Error    string          `json:"error,omitempty"`
+	Reason   string          `json:"reason,omitempty"`
+	Version  string          `json:"version,omitempty"`
+	State    *DaemonState    `json:"state,omitempty"`
+	Transfer *ActiveTransfer `json:"transfer,omitempty"`
+	Files    []DeliveredFile `json:"files,omitempty"`
+	Debug    *DebugSnapshot  `json:"debug,omitempty"`
 }
 
 // NewDaemon wires together identity, settings, storage, firewall, discovery, and protocol.
-// Importantly, NO network port or nftables rule is opened at construction time!
+// Importantly, NO network port or nftables rule is opened at construction time.
 func NewDaemon(iface string, port int, idleExitDur time.Duration, identity *Identity, settings *SettingsStore, storage *Storage, fw Firewall, resolver *PeerResolver, onIdleExit func()) *Daemon {
 	d := &Daemon{
-		iface:         iface,
-		port:          port,
-		actualPort:    port,
-		idleExitDur:   idleExitDur,
-		identity:      identity,
-		settings:      settings,
-		storage:       storage,
-		firewall:      fw,
-		resolver:      resolver,
-		onIdleExit:    onIdleExit,
-		oneshotLeases: map[string]struct{}{},
-		clients:       map[*ipcClient]struct{}{},
+		iface:           iface,
+		port:            port,
+		actualPort:      port,
+		idleExitDur:     idleExitDur,
+		identity:        identity,
+		settings:        settings,
+		storage:         storage,
+		firewall:        fw,
+		resolver:        resolver,
+		onIdleExit:      onIdleExit,
+		discoveryLeases: map[string]*time.Timer{},
+		clients:         map[*ipcClient]struct{}{},
 	}
 
 	d.proto = NewProtocolEngine(identity, settings, storage, ProtocolHooks{
+		ResolveReceivePolicy: func() *ReceivePolicy {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			rl := d.receiveLease
+			if rl == nil || rl.Draining || !time.Now().Before(rl.ExpiresAt) {
+				return nil
+			}
+			exts := append([]string(nil), rl.AcceptExtensions...)
+			return &ReceivePolicy{
+				OwnerClientID:    rl.OwnerClientID,
+				OwnerPeer:        rl.OwnerPeer,
+				DestDir:          rl.DestDir,
+				AcceptExtensions: exts,
+				MaxFileBytes:     rl.MaxFileBytes,
+				MaxFiles:         rl.MaxFiles,
+				AllowAutoAccept:  rl.AllowAutoAccept,
+			}
+		},
 		OnStateChange: func() {
 			d.BroadcastState()
 		},
@@ -161,20 +235,25 @@ func NewDaemon(iface string, port int, idleExitDur time.Duration, identity *Iden
 			d.mu.Unlock()
 			d.BroadcastState()
 		},
-		OnTransferDone: func(tr ActiveTransfer, saved []SpoolItem) {
+		OnTransferDone: func(tr ActiveTransfer, delivered []DeliveredFile) {
 			ev := IPCResponse{
 				Type:     "transfer_done",
 				OK:       tr.State == "done",
 				Error:    tr.Error,
 				Transfer: &tr,
-				Items:    saved,
+				Files:    delivered,
 			}
-			// Scope outbound transfer_done strictly to the initiating IPC client so other
-			// background OAP apps (e.g. standalone LocalSend) do not pop duplicate modals.
-			if tr.Direction == "out" && tr.ownerClientID != "" {
+			// Strictly unicast transfer_done to the owning IPC client (both inbound & outbound).
+			if tr.ownerClientID != "" {
 				d.sendEventToClient(tr.ownerClientID, ev)
 			} else {
 				d.broadcastEvent(ev)
+			}
+
+			if tr.Direction == "in" {
+				d.finalizeDrainingOrExpiredReceive(tr.ownerClientID)
+			} else {
+				d.maybeStopNetwork()
 			}
 			d.BroadcastState()
 		},
@@ -185,6 +264,67 @@ func NewDaemon(iface string, port int, idleExitDur time.Duration, identity *Iden
 	})
 	d.proto.AttachDiscovery(d.discovery)
 	return d
+}
+
+func isDebugAuthorized(peer PeerIdentity) bool {
+	return peer.UID == 0 || peer.AppID == "localsend"
+}
+
+func clampDurationSec(sec, defSec int) int {
+	if sec <= 0 {
+		sec = defSec
+	}
+	if sec < 15 {
+		sec = 15
+	}
+	if sec > 600 {
+		sec = 600
+	}
+	return sec
+}
+
+func sanitizeAppName(s string) string {
+	clean := strings.TrimSpace(s)
+	var b strings.Builder
+	for _, r := range clean {
+		if r >= 32 && r != '\n' && r != '\r' {
+			b.WriteRune(r)
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if len(out) > 32 {
+		out = out[:32]
+	}
+	return out
+}
+
+func normalizeExtensions(exts []string) []string {
+	if len(exts) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(exts))
+	seen := map[string]struct{}{}
+	for _, raw := range exts {
+		e := strings.ToLower(strings.TrimSpace(raw))
+		if e == "" || e == "*" || e == ".*" {
+			continue
+		}
+		if !strings.HasPrefix(e, ".") {
+			e = "." + e
+		}
+		if _, dup := seen[e]; !dup {
+			seen[e] = struct{}{}
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (d *Daemon) desiredDeviceModelLocked() string {
+	if d.receiveLease != nil && !d.receiveLease.Draining && d.receiveLease.AppName != "" {
+		return "BMW · " + d.receiveLease.AppName
+	}
+	return "BMW iDrive"
 }
 
 // ServeUnix accepts client connections on ln until ctx is cancelled.
@@ -220,6 +360,16 @@ func (d *Daemon) Shutdown() {
 		d.idleTimer.Stop()
 		d.idleTimer = nil
 	}
+	if d.receiveLease != nil && d.receiveLease.timer != nil {
+		d.receiveLease.timer.Stop()
+	}
+	d.receiveLease = nil
+	for _, t := range d.discoveryLeases {
+		if t != nil {
+			t.Stop()
+		}
+	}
+	d.discoveryLeases = map[string]*time.Timer{}
 	clients := make([]*ipcClient, 0, len(d.clients))
 	for c := range d.clients {
 		clients = append(clients, c)
@@ -233,32 +383,66 @@ func (d *Daemon) Shutdown() {
 	}
 }
 
-// Snapshot returns the full state for UI rendering.
-func (d *Daemon) Snapshot() DaemonState {
+// SnapshotForClient builds a privacy-scoped state snapshot strictly tailored to client c.
+func (d *Daemon) SnapshotForClient(c *ipcClient) DaemonState {
 	cfg := d.settings.Snapshot()
 	pend, tr := d.proto.SnapshotStatus()
 
+	clientID := ""
+	appID := ""
+	if c != nil {
+		clientID = c.id
+		appID = c.peer.AppID
+	}
+
 	d.mu.Lock()
 	active := d.sharingActive
-	rem := 0
-	if active && d.windowActive {
-		if secs := int(time.Until(d.sharingUntil).Seconds() + 0.5); secs > 0 {
-			rem = secs
-		}
-	}
 	localIP := d.localIP
 	actualPort := d.actualPort
+	discovering := false
+	if c != nil && len(c.leases) > 0 {
+		discovering = true
+	}
+	receiveOwner := "none"
+	receiving := false
+	draining := false
+	rem := 0
+	if d.receiveLease != nil {
+		if clientID != "" && d.receiveLease.OwnerClientID == clientID {
+			receiveOwner = "self"
+			draining = d.receiveLease.Draining
+			receiving = !d.receiveLease.Draining
+			if receiving {
+				if secs := int(time.Until(d.receiveLease.ExpiresAt).Seconds() + 0.5); secs > 0 {
+					rem = secs
+				}
+			}
+		} else {
+			receiveOwner = "other"
+		}
+	}
 	d.mu.Unlock()
+
+	var myPend *PendingIncoming
+	if pend != nil && clientID != "" && pend.ownerClientID == clientID {
+		myPend = pend
+	}
+
+	var myTr *ActiveTransfer
+	busy := false
+	if tr != nil {
+		if clientID != "" && tr.ownerClientID == clientID {
+			myTr = tr
+		} else {
+			busy = true
+		}
+	}
 
 	peers := []PeerInfo{}
 	if active {
-		peers = d.discovery.Peers()
+		peers = d.discovery.PeersForApp(appID)
 	}
-	trusted := make([]TrustedDevice, 0, len(cfg.Trusted))
-	for _, td := range cfg.Trusted {
-		trusted = append(trusted, td)
-	}
-	sort.Slice(trusted, func(i, j int) bool { return trusted[i].AddedAt > trusted[j].AddedAt })
+	autoAcc, trusted := d.settings.AppSnapshot(appID)
 
 	return DaemonState{
 		Version:           DaemonVersion,
@@ -266,24 +450,42 @@ func (d *Daemon) Snapshot() DaemonState {
 		Alias:             cfg.Alias,
 		Fingerprint:       d.identity.Fingerprint,
 		Active:            active,
+		Discovering:       discovering,
+		Receiving:         receiving,
+		Draining:          draining,
+		ReceiveOwner:      receiveOwner,
+		Busy:              busy,
 		RemainingSec:      rem,
-		AutoOffSec:        cfg.AutoOffSec,
-		AutoAcceptTrusted: cfg.AutoAcceptTrusted,
+		AutoAcceptTrusted: autoAcc,
 		LocalIP:           localIP,
 		Port:              actualPort,
 		Peers:             peers,
-		PendingIncoming:   pend,
-		ActiveTransfer:    tr,
+		PendingIncoming:   myPend,
+		ActiveTransfer:    myTr,
 		Trusted:           trusted,
-		Storage:           d.storage.Stats(),
-		USBDrives:         d.storage.ListUSBDrives(),
 	}
 }
 
-// BroadcastState pushes an updated state snapshot to all subscribed clients.
+// BroadcastState pushes each subscribed client's own projected state snapshot.
 func (d *Daemon) BroadcastState() {
-	st := d.Snapshot()
-	d.broadcastEvent(IPCResponse{Type: "state", OK: true, State: &st})
+	d.mu.Lock()
+	clients := make([]*ipcClient, 0, len(d.clients))
+	for c := range d.clients {
+		if c.subscribe {
+			clients = append(clients, c)
+		}
+	}
+	d.mu.Unlock()
+
+	for _, c := range clients {
+		st := d.SnapshotForClient(c)
+		ev := IPCResponse{Type: "state", OK: true, State: &st}
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			continue
+		}
+		c.enqueueRaw(append(raw, '\n'), true)
+	}
 }
 
 func (d *Daemon) sendEventToClient(clientID string, ev IPCResponse) {
@@ -334,7 +536,6 @@ func (c *ipcClient) enqueueRaw(raw []byte, droppable bool) {
 		select {
 		case c.sendCh <- raw:
 		default:
-			// Drop stale state push if this client is slow; never block transfers.
 		}
 		return
 	}
@@ -382,13 +583,14 @@ func (d *Daemon) handleClient(conn *net.UnixConn) {
 // ServeConn handles one NDJSON IPC stream (used by both Unix sockets and in-memory tests).
 func (d *Daemon) ServeConn(conn net.Conn, peer PeerIdentity) {
 	client := &ipcClient{
-		id:        "cli_" + randomID(6),
-		conn:      conn,
-		peer:      peer,
-		sendCh:    make(chan []byte, 32),
-		doneCh:    make(chan struct{}),
-		leases:    map[string]struct{}{},
-		subscribe: true,
+		id:          "cli_" + randomID(6),
+		conn:        conn,
+		peer:        peer,
+		connectedAt: time.Now().UnixMilli(),
+		sendCh:      make(chan []byte, 32),
+		doneCh:      make(chan struct{}),
+		leases:      map[string]struct{}{},
+		subscribe:   true,
 	}
 	go client.writeLoop()
 
@@ -402,10 +604,7 @@ func (d *Daemon) ServeConn(conn net.Conn, peer PeerIdentity) {
 
 	defer func() {
 		client.close()
-		d.releaseClientLeases(client)
-		d.mu.Lock()
-		delete(d.clients, client)
-		d.mu.Unlock()
+		d.onClientDisconnect(client)
 		d.resetIdleTimer()
 	}()
 
@@ -424,7 +623,7 @@ func (d *Daemon) ServeConn(conn net.Conn, peer PeerIdentity) {
 		}
 		var req IPCRequest
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			client.writeJSON(IPCResponse{Type: "reply", OK: false, Error: "invalid json request"})
+			client.writeJSON(IPCResponse{Type: "reply", OK: false, Status: 400, Error: "invalid json request"})
 			continue
 		}
 		resp := d.dispatch(client, req)
@@ -437,34 +636,24 @@ func (d *Daemon) ServeConn(conn net.Conn, peer PeerIdentity) {
 func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 	switch req.Op {
 	case "ping":
-		st := d.Snapshot()
+		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Version: DaemonVersion, State: &st}
 
 	case "state":
-		st := d.Snapshot()
+		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, State: &st}
 
-	case "start_sharing":
-		dur := req.DurationSec
-		if dur <= 0 {
-			dur = d.settings.Snapshot().AutoOffSec
-		}
-		if dur < 15 {
-			dur = 15
-		}
-		if dur > 600 {
-			dur = 600
-		}
-		oneshot := req.Mode == "oneshot"
-		if err := d.startSharing(c, time.Duration(dur)*time.Second, oneshot); err != nil {
+	case "start_discovery":
+		dur := time.Duration(clampDurationSec(req.DurationSec, DefaultDiscoverySec)) * time.Second
+		if err := d.acquireDiscoveryLease(c, "disc_"+c.id, dur); err != nil {
 			return IPCResponse{OK: false, Error: err.Error()}
 		}
-		st := d.Snapshot()
+		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, State: &st}
 
-	case "stop_sharing":
-		d.stopSessionLockedOuter()
-		st := d.Snapshot()
+	case "stop_discovery":
+		d.releaseDiscoveryLease(c, "disc_"+c.id)
+		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, State: &st}
 
 	case "refresh_peers":
@@ -472,114 +661,36 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		active := d.sharingActive
 		d.mu.Unlock()
 		if !active {
-			return IPCResponse{OK: false, Error: "Start sharing first to search for nearby devices"}
+			return IPCResponse{OK: false, Status: 400, Error: "Start discovery or receiving first to search for nearby devices"}
 		}
 		go d.discovery.TriggerRefresh()
-		st := d.Snapshot()
+		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, State: &st}
 
+	case "start_receive":
+		return d.handleStartReceive(c, req)
+
+	case "stop_receive":
+		return d.handleStopReceive(c, req.IfIdle)
+
 	case "respond_incoming":
-		if err := d.proto.RespondIncoming(req.TransferID, req.Accept); err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
+		if status, err := d.proto.RespondIncoming(c.id, req.TransferID, req.Accept); err != nil {
+			return IPCResponse{OK: false, Status: status, Error: err.Error()}
 		}
-		st := d.Snapshot()
+		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, State: &st}
 
 	case "cancel_transfer":
-		d.proto.CancelActiveTransfer()
-		st := d.Snapshot()
+		if status, err := d.proto.CancelTransferForClient(c.id); err != nil {
+			return IPCResponse{OK: false, Status: status, Error: err.Error()}
+		}
+		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, State: &st}
-
-	case "enqueue_outbox":
-		// Pure offline operation — never opens Wi-Fi port or nftables rules!
-		realPath, _, err := d.resolver.ValidateReadableFile(c.peer, req.Path, false)
-		if err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
-		}
-		item, err := d.storage.EnqueueOutbox(realPath, req.Title, req.MimeType, c.peer.AppID)
-		if err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
-		}
-		d.BroadcastState()
-		return IPCResponse{OK: true, Item: &item}
-
-	case "list_outbox":
-		return IPCResponse{OK: true, Items: d.storage.List("outbox", req.Ext)}
-
-	case "delete_outbox":
-		if err := d.storage.Delete("outbox", req.FileID); err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
-		}
-		d.BroadcastState()
-		return IPCResponse{OK: true}
-
-	case "list_inbox":
-		return IPCResponse{OK: true, Items: d.storage.List("inbox", req.Ext)}
-
-	case "delete_inbox":
-		if err := d.storage.Delete("inbox", req.FileID); err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
-		}
-		d.BroadcastState()
-		return IPCResponse{OK: true}
-
-	case "clear_inbox":
-		if err := d.storage.Clear("inbox"); err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
-		}
-		d.BroadcastState()
-		return IPCResponse{OK: true}
-
-	case "clear_all":
-		bucket := req.Bucket
-		if bucket == "" {
-			bucket = "all"
-		}
-		if bucket != "inbox" && bucket != "outbox" && bucket != "all" {
-			return IPCResponse{OK: false, Error: "invalid bucket"}
-		}
-		if err := d.storage.Clear(bucket); err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
-		}
-		d.BroadcastState()
-		st := d.Snapshot()
-		return IPCResponse{OK: true, State: &st}
-
-	case "claim_inbox":
-		destPath, err := d.resolver.ValidateClaimDest(c.peer, req.DestRelPath)
-		if err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
-		}
-		item, err := d.storage.ClaimInboxToApp(req.FileID, destPath, c.peer, req.RemoveAfter)
-		if err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
-		}
-		if req.RemoveAfter {
-			d.BroadcastState()
-		}
-		return IPCResponse{OK: true, Item: &item, DestPath: destPath}
-
-	case "export_inbox_usb":
-		destPath, err := d.storage.ExportInboxToUSB(req.FileID, req.Drive)
-		if err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
-		}
-		return IPCResponse{OK: true, DestPath: destPath}
-
-	case "list_usb":
-		return IPCResponse{OK: true, USBDrives: d.storage.ListUSBDrives()}
-
-	case "browse_usb":
-		entries, err := d.storage.BrowseUSB(req.Drive, req.RelPath)
-		if err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
-		}
-		return IPCResponse{OK: true, Entries: entries}
 
 	case "send_file":
 		realPath, _, err := d.resolver.ValidateReadableFile(c.peer, req.Path, true)
 		if err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
+			return IPCResponse{OK: false, Status: 403, Error: err.Error()}
 		}
 		name := req.Title
 		if name == "" {
@@ -589,17 +700,17 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 
 	case "send_multiple_files":
 		if len(req.Files) == 0 {
-			return IPCResponse{OK: false, Error: "no files selected"}
+			return IPCResponse{OK: false, Status: 400, Error: "no files selected"}
 		}
 		if len(req.Files) > maxSendBatchFiles {
-			return IPCResponse{OK: false, Error: fmt.Sprintf("too many files in one transfer (max %d)", maxSendBatchFiles)}
+			return IPCResponse{OK: false, Status: 400, Error: fmt.Sprintf("too many files in one transfer (max %d)", maxSendBatchFiles)}
 		}
 		specs := make([]SendSpec, 0, len(req.Files))
 		seen := make(map[string]struct{}, len(req.Files))
 		for _, f := range req.Files {
 			realPath, _, err := d.resolver.ValidateReadableFile(c.peer, f.Path, true)
 			if err != nil {
-				return IPCResponse{OK: false, Error: err.Error()}
+				return IPCResponse{OK: false, Status: 403, Error: err.Error()}
 			}
 			if _, dup := seen[realPath]; dup {
 				continue
@@ -612,87 +723,275 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 			specs = append(specs, SendSpec{Path: realPath, FileName: name, MimeType: f.MimeType})
 		}
 		if len(specs) == 0 {
-			return IPCResponse{OK: false, Error: "no files selected"}
+			return IPCResponse{OK: false, Status: 400, Error: "no files selected"}
 		}
 		return d.handleSend(c, req.PeerID, specs)
 
-	case "send_outbox":
-		item, fullPath, err := d.storage.GetPath("outbox", req.FileID)
+	case "set_alias":
+		if req.Alias == nil {
+			return IPCResponse{OK: false, Status: 400, Error: "missing alias"}
+		}
+		updatedAlias, err := d.settings.SetAlias(*req.Alias)
 		if err != nil {
 			return IPCResponse{OK: false, Error: err.Error()}
 		}
-		return d.handleSend(c, req.PeerID, []SendSpec{{Path: fullPath, FileName: item.FileName, MimeType: item.MimeType}})
-
-	case "send_inbox":
-		item, fullPath, err := d.storage.GetPath("inbox", req.FileID)
-		if err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
-		}
-		return d.handleSend(c, req.PeerID, []SendSpec{{Path: fullPath, FileName: item.FileName, MimeType: item.MimeType}})
-
-	case "send_usb":
-		fullPath, _, err := d.storage.ResolveUSBFile(req.Drive, req.RelPath)
-		if err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
-		}
-		return d.handleSend(c, req.PeerID, []SendSpec{{Path: fullPath, FileName: filepath.Base(fullPath)}})
-
-	case "set_settings":
-		updated, err := d.settings.Update(req.Alias, req.AutoOffSec, req.AutoAccept)
-		if err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
-		}
-		d.proto.UpdateAlias(updated.Alias)
-		d.BroadcastState()
-		st := d.Snapshot()
+		d.applyUpdatedAlias(updatedAlias)
+		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, State: &st}
 
 	case "new_random_name":
-		updated, err := d.settings.RegenerateAlias()
+		updatedAlias, err := d.settings.RegenerateAlias()
 		if err != nil {
 			return IPCResponse{OK: false, Error: err.Error()}
 		}
-		d.proto.UpdateAlias(updated.Alias)
-		d.mu.Lock()
-		active := d.sharingActive
-		d.mu.Unlock()
-		if active {
-			go d.discovery.TriggerRefresh()
-		}
-		d.BroadcastState()
-		st := d.Snapshot()
+		d.applyUpdatedAlias(updatedAlias)
+		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, State: &st}
 
-	case "forget_trusted":
-		if _, err := d.settings.ForgetDevice(req.Fingerprint); err != nil {
+	case "set_auto_accept":
+		if req.AutoAccept == nil {
+			return IPCResponse{OK: false, Status: 400, Error: "missing autoAcceptTrusted"}
+		}
+		if err := d.settings.SetAppAutoAccept(c.peer.AppID, *req.AutoAccept); err != nil {
 			return IPCResponse{OK: false, Error: err.Error()}
 		}
 		d.BroadcastState()
-		st := d.Snapshot()
+		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, State: &st}
 
+	case "forget_trusted":
+		if err := d.settings.ForgetDeviceForApp(c.peer.AppID, req.Fingerprint); err != nil {
+			return IPCResponse{OK: false, Error: err.Error()}
+		}
+		d.BroadcastState()
+		st := d.SnapshotForClient(c)
+		return IPCResponse{OK: true, State: &st}
+
+	case "debug_status":
+		if !isDebugAuthorized(c.peer) {
+			return IPCResponse{OK: false, Status: 403, Error: "Diagnostics access is restricted to MGU LocalSend"}
+		}
+		dbg := d.buildDebugSnapshot()
+		return IPCResponse{OK: true, Debug: &dbg}
+
+	case "debug_force_reset":
+		if !isDebugAuthorized(c.peer) {
+			return IPCResponse{OK: false, Status: 403, Error: "Diagnostics access is restricted to MGU LocalSend"}
+		}
+		d.forceResetAllSessions(c.id)
+		dbg := d.buildDebugSnapshot()
+		st := d.SnapshotForClient(c)
+		return IPCResponse{OK: true, Debug: &dbg, State: &st}
+
 	default:
-		return IPCResponse{OK: false, Error: "unknown operation: " + req.Op}
+		return IPCResponse{OK: false, Status: 400, Error: "unknown operation: " + req.Op}
 	}
 }
 
+func (d *Daemon) applyUpdatedAlias(alias string) {
+	d.proto.UpdateAlias(alias)
+	d.mu.Lock()
+	active := d.sharingActive
+	d.mu.Unlock()
+	if active {
+		go d.discovery.TriggerRefresh()
+	}
+	d.BroadcastState()
+}
+
+func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
+	// Block preemption while another client has an active transmission in progress (409).
+	_, activeTr := d.proto.SnapshotStatus()
+	if activeTr != nil && activeTr.ownerClientID != c.id {
+		return IPCResponse{OK: false, Status: 409, Error: "Another transfer is currently in progress"}
+	}
+
+	destDir, cleanSub, err := d.resolver.ValidateReceiveDir(c.peer, req.DestSubdir)
+	if err != nil {
+		return IPCResponse{OK: false, Status: 403, Error: err.Error()}
+	}
+
+	dur := time.Duration(clampDurationSec(req.DurationSec, DefaultReceiveSec)) * time.Second
+	allowAuto := true
+	if req.AllowAutoAccept != nil {
+		allowAuto = *req.AllowAutoAccept
+	}
+	appName := sanitizeAppName(req.AppName)
+	exts := normalizeExtensions(req.AcceptExtensions)
+	leaseID := "rcv_" + randomID(6)
+
+	d.mu.Lock()
+	// Re-check under lock in case a transfer became active concurrently.
+	if d.transferActive {
+		if _, curTr := d.proto.SnapshotStatus(); curTr != nil && curTr.ownerClientID != c.id {
+			d.mu.Unlock()
+			return IPCResponse{OK: false, Status: 409, Error: "Another transfer is currently in progress"}
+		}
+	}
+	if err := d.ensureNetworkUpLocked(); err != nil {
+		d.mu.Unlock()
+		return IPCResponse{OK: false, Error: err.Error()}
+	}
+
+	revokedClientID := ""
+	if d.receiveLease != nil {
+		if d.receiveLease.timer != nil {
+			d.receiveLease.timer.Stop()
+		}
+		if d.receiveLease.OwnerClientID != c.id {
+			revokedClientID = d.receiveLease.OwnerClientID
+		}
+	}
+
+	lease := &ReceiveLease{
+		LeaseID:          leaseID,
+		OwnerClientID:    c.id,
+		OwnerPeer:        c.peer,
+		AppName:          appName,
+		DestDir:          destDir,
+		DestSubdir:       cleanSub,
+		AcceptExtensions: exts,
+		MaxFileBytes:     req.MaxFileBytes,
+		MaxFiles:         req.MaxFiles,
+		AllowAutoAccept:  allowAuto,
+		ExpiresAt:        time.Now().Add(dur),
+		Draining:         false,
+	}
+	lease.timer = time.AfterFunc(dur, func() {
+		d.onReceiveLeaseExpired(leaseID)
+	})
+	d.receiveLease = lease
+	deviceModel := d.desiredDeviceModelLocked()
+	d.mu.Unlock()
+
+	if revokedClientID != "" {
+		d.proto.AbortPendingForOwner(revokedClientID)
+		d.sendEventToClient(revokedClientID, IPCResponse{
+			Type:   "receive_revoked",
+			OK:     true,
+			Reason: "preempted",
+		})
+	}
+	d.proto.UpdateDeviceModel(deviceModel)
+	d.discovery.SetDeviceModel(deviceModel)
+	d.BroadcastState()
+
+	st := d.SnapshotForClient(c)
+	return IPCResponse{OK: true, State: &st}
+}
+
+func (d *Daemon) handleStopReceive(c *ipcClient, ifIdle bool) IPCResponse {
+	_, activeTr := d.proto.SnapshotStatus()
+	hasOwnInbound := activeTr != nil && activeTr.Direction == "in" && activeTr.ownerClientID == c.id
+
+	d.mu.Lock()
+	if d.receiveLease == nil || d.receiveLease.OwnerClientID != c.id {
+		d.mu.Unlock()
+		st := d.SnapshotForClient(c)
+		return IPCResponse{OK: true, State: &st}
+	}
+	if d.receiveLease.timer != nil {
+		d.receiveLease.timer.Stop()
+		d.receiveLease.timer = nil
+	}
+	if ifIdle && hasOwnInbound {
+		d.receiveLease.Draining = true
+		deviceModel := d.desiredDeviceModelLocked()
+		d.mu.Unlock()
+
+		d.proto.AbortPendingForOwner(c.id)
+		d.proto.UpdateDeviceModel(deviceModel)
+		d.discovery.SetDeviceModel(deviceModel)
+		d.BroadcastState()
+		st := d.SnapshotForClient(c)
+		return IPCResponse{OK: true, State: &st}
+	}
+
+	d.receiveLease = nil
+	deviceModel := d.desiredDeviceModelLocked()
+	d.mu.Unlock()
+
+	d.proto.AbortClientTransfers(c.id)
+	d.proto.UpdateDeviceModel(deviceModel)
+	d.discovery.SetDeviceModel(deviceModel)
+	d.maybeStopNetwork()
+	d.BroadcastState()
+
+	st := d.SnapshotForClient(c)
+	return IPCResponse{OK: true, State: &st}
+}
+
+func (d *Daemon) onReceiveLeaseExpired(leaseID string) {
+	_, activeTr := d.proto.SnapshotStatus()
+
+	d.mu.Lock()
+	rl := d.receiveLease
+	if rl == nil || rl.LeaseID != leaseID {
+		d.mu.Unlock()
+		return
+	}
+	ownerID := rl.OwnerClientID
+	if activeTr != nil && activeTr.Direction == "in" && activeTr.ownerClientID == ownerID {
+		// Active inbound bytes moving -> drain cleanly until transfer finishes.
+		rl.Draining = true
+		deviceModel := d.desiredDeviceModelLocked()
+		d.mu.Unlock()
+		d.proto.UpdateDeviceModel(deviceModel)
+		d.discovery.SetDeviceModel(deviceModel)
+		d.BroadcastState()
+		return
+	}
+	d.receiveLease = nil
+	deviceModel := d.desiredDeviceModelLocked()
+	d.mu.Unlock()
+
+	d.proto.AbortPendingForOwner(ownerID)
+	d.proto.UpdateDeviceModel(deviceModel)
+	d.discovery.SetDeviceModel(deviceModel)
+	d.maybeStopNetwork()
+	d.BroadcastState()
+}
+
+func (d *Daemon) finalizeDrainingOrExpiredReceive(ownerClientID string) {
+	d.mu.Lock()
+	rl := d.receiveLease
+	if rl == nil || rl.OwnerClientID != ownerClientID || (!rl.Draining && time.Now().Before(rl.ExpiresAt)) {
+		d.mu.Unlock()
+		time.AfterFunc(100*time.Millisecond, d.maybeStopNetwork)
+		return
+	}
+	if rl.timer != nil {
+		rl.timer.Stop()
+	}
+	d.receiveLease = nil
+	deviceModel := d.desiredDeviceModelLocked()
+	d.mu.Unlock()
+
+	d.proto.UpdateDeviceModel(deviceModel)
+	d.discovery.SetDeviceModel(deviceModel)
+	// Allow the final /upload HTTP 200 OK response to flush before tearing down firewall/server.
+	time.AfterFunc(100*time.Millisecond, d.maybeStopNetwork)
+}
+
 func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCResponse {
-	var oneshotLeaseID string
+	if _, activeTr := d.proto.SnapshotStatus(); activeTr != nil {
+		return IPCResponse{OK: false, Status: 409, Error: "Another transfer is currently in progress"}
+	}
+
+	var sendLeaseID string
 	d.mu.Lock()
 	wasActive := d.sharingActive
 	d.mu.Unlock()
 
 	if !wasActive {
-		// Auto-activate a short one-shot lease and tear down right after sending.
-		oneshotLeaseID = "send_" + randomID(4)
+		sendLeaseID = "send_" + randomID(4)
 		leaseDur := 90 * time.Second
 		if len(specs) > 1 {
 			leaseDur = 600 * time.Second
 		}
-		if err := d.acquireOneshotLease(c, oneshotLeaseID, leaseDur); err != nil {
+		if err := d.acquireDiscoveryLease(c, sendLeaseID, leaseDur); err != nil {
 			return IPCResponse{OK: false, Error: err.Error()}
 		}
-		// Give discovery a brief moment to locate peers if none known yet.
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, ok := d.discovery.GetPeer(peerID); ok || (peerID == "" && len(d.discovery.Peers()) > 0) {
@@ -710,97 +1009,235 @@ func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCRe
 		peer, ok = peers[0], true
 	}
 	if !ok {
-		if oneshotLeaseID != "" {
-			d.releaseOneshotLease(c, oneshotLeaseID)
+		if sendLeaseID != "" {
+			d.releaseDiscoveryLease(c, sendLeaseID)
 		}
-		return IPCResponse{OK: false, Error: "Device is no longer available"}
+		return IPCResponse{OK: false, Status: 404, Error: "Device is no longer available"}
 	}
 
-	// Run transfer asynchronously so IPC stays responsive (progress & cancel work live),
-	// but wait until activeTr/outCancel are armed so immediate cancel_transfer works cleanly
-	// and concurrent-transfer / file-stat errors fail synchronously.
-	armedCh := make(chan error, 1)
+	armedCh := make(chan armResult, 1)
 	ownerID := ""
+	ownerApp := ""
 	if c != nil {
 		ownerID = c.id
+		ownerApp = c.peer.AppID
 	}
 	go func() {
 		defer func() {
-			if oneshotLeaseID != "" {
-				d.releaseOneshotLease(c, oneshotLeaseID)
+			if sendLeaseID != "" {
+				d.releaseDiscoveryLease(c, sendLeaseID)
 			}
 		}()
-		_, _ = d.proto.sendFilesInternal(context.Background(), peer, specs, ownerID, armedCh)
+		_, _ = d.proto.sendFilesInternal(context.Background(), peer, specs, ownerID, ownerApp, armedCh)
 	}()
 
-	if armErr := <-armedCh; armErr != nil {
-		return IPCResponse{OK: false, Error: armErr.Error()}
+	if res := <-armedCh; res.err != nil {
+		return IPCResponse{OK: false, Status: res.status, Error: res.err.Error()}
 	}
 
-	st := d.Snapshot()
+	st := d.SnapshotForClient(c)
 	return IPCResponse{OK: true, State: &st}
 }
 
-// --- Strictly On-Demand Session Lifecycle ---
+// --- Strictly On-Demand Discovery & Receive Session Lifecycle ---
 
-func (d *Daemon) startSharing(c *ipcClient, dur time.Duration, oneshot bool) error {
-	if oneshot {
-		return d.acquireOneshotLease(c, "client_"+randomID(4), dur)
-	}
+func (d *Daemon) acquireDiscoveryLease(c *ipcClient, leaseID string, maxDur time.Duration) error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if err := d.ensureNetworkUpLocked(); err != nil {
+		d.mu.Unlock()
 		return err
 	}
-	d.windowActive = true
-	d.sharingUntil = time.Now().Add(dur)
-	go d.BroadcastState()
-	return nil
-}
-
-func (d *Daemon) acquireOneshotLease(c *ipcClient, leaseID string, maxDur time.Duration) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if err := d.ensureNetworkUpLocked(); err != nil {
-		return err
+	if prev := d.discoveryLeases[leaseID]; prev != nil {
+		prev.Stop()
 	}
-	d.oneshotLeases[leaseID] = struct{}{}
+	d.discoveryLeases[leaseID] = time.AfterFunc(maxDur, func() {
+		d.releaseDiscoveryLease(c, leaseID)
+	})
 	if c != nil {
 		c.leases[leaseID] = struct{}{}
 	}
-	// Safety cap even if client forgets to release lease.
-	go func() {
-		time.Sleep(maxDur)
-		d.releaseOneshotLease(c, leaseID)
-	}()
-	go d.BroadcastState()
+	d.mu.Unlock()
+
+	d.BroadcastState()
 	return nil
 }
 
-func (d *Daemon) releaseOneshotLease(c *ipcClient, leaseID string) {
+func (d *Daemon) releaseDiscoveryLease(c *ipcClient, leaseID string) {
 	d.mu.Lock()
-	delete(d.oneshotLeases, leaseID)
+	if t := d.discoveryLeases[leaseID]; t != nil {
+		t.Stop()
+	}
+	delete(d.discoveryLeases, leaseID)
 	if c != nil {
 		delete(c.leases, leaseID)
 	}
-	shouldStop := d.sharingActive && !d.windowActive && len(d.oneshotLeases) == 0 && !d.transferActive
+	d.mu.Unlock()
+
+	d.maybeStopNetwork()
+	d.BroadcastState()
+}
+
+func (d *Daemon) onClientDisconnect(c *ipcClient) {
+	d.mu.Lock()
+	delete(d.clients, c)
+	for id := range c.leases {
+		if t := d.discoveryLeases[id]; t != nil {
+			t.Stop()
+		}
+		delete(d.discoveryLeases, id)
+	}
+	c.leases = map[string]struct{}{}
+
+	ownedReceive := false
+	if d.receiveLease != nil && d.receiveLease.OwnerClientID == c.id {
+		if d.receiveLease.timer != nil {
+			d.receiveLease.timer.Stop()
+		}
+		d.receiveLease = nil
+		ownedReceive = true
+	}
+	deviceModel := d.desiredDeviceModelLocked()
+	d.mu.Unlock()
+
+	d.proto.AbortClientTransfers(c.id)
+	if ownedReceive {
+		d.proto.UpdateDeviceModel(deviceModel)
+		d.discovery.SetDeviceModel(deviceModel)
+	}
+	d.maybeStopNetwork()
+	d.BroadcastState()
+}
+
+func (d *Daemon) maybeStopNetwork() {
+	d.mu.Lock()
+	shouldStop := !d.stopped && d.sharingActive && d.receiveLease == nil && len(d.discoveryLeases) == 0 && !d.transferActive
 	d.mu.Unlock()
 	if shouldStop {
 		d.stopSessionLockedOuter()
 	}
 }
 
-func (d *Daemon) releaseClientLeases(c *ipcClient) {
+func (d *Daemon) buildDebugSnapshot() DebugSnapshot {
+	_, tr := d.proto.SnapshotStatus()
+
 	d.mu.Lock()
-	for id := range c.leases {
-		delete(d.oneshotLeases, id)
+	active := d.sharingActive
+	localIP := d.localIP
+	port := d.actualPort
+	discCount := len(d.discoveryLeases)
+
+	var rcvInfo *DebugReceiveInfo
+	rcvOwnerID := ""
+	if rl := d.receiveLease; rl != nil {
+		rcvOwnerID = rl.OwnerClientID
+		state := "idle"
+		if tr != nil && tr.Direction == "in" && tr.ownerClientID == rl.OwnerClientID {
+			if rl.Draining {
+				state = "draining"
+			} else {
+				state = "transferring"
+			}
+		} else if rl.Draining {
+			state = "draining"
+		}
+		rem := 0
+		if !rl.Draining {
+			if secs := int(time.Until(rl.ExpiresAt).Seconds() + 0.5); secs > 0 {
+				rem = secs
+			}
+		}
+		rcvInfo = &DebugReceiveInfo{
+			OwnerApp:     rl.OwnerPeer.AppID,
+			OwnerUID:     rl.OwnerPeer.UID,
+			AppName:      rl.AppName,
+			State:        state,
+			RemainingSec: rem,
+			DestSubdir:   rl.DestSubdir,
+		}
 	}
-	c.leases = map[string]struct{}{}
-	shouldStop := d.sharingActive && !d.windowActive && len(d.oneshotLeases) == 0 && !d.transferActive
+
+	clients := make([]DebugClientInfo, 0, len(d.clients))
+	for cl := range d.clients {
+		clients = append(clients, DebugClientInfo{
+			AppID:           cl.peer.AppID,
+			UID:             cl.peer.UID,
+			PID:             cl.peer.PID,
+			DiscoveryLeases: len(cl.leases),
+			OwnsReceive:     rcvOwnerID != "" && cl.id == rcvOwnerID,
+		})
+	}
 	d.mu.Unlock()
-	if shouldStop {
-		d.stopSessionLockedOuter()
+
+	sort.Slice(clients, func(i, j int) bool {
+		if clients[i].AppID != clients[j].AppID {
+			return clients[i].AppID < clients[j].AppID
+		}
+		return clients[i].PID < clients[j].PID
+	})
+
+	var trInfo *DebugTransferInfo
+	if tr != nil {
+		trInfo = &DebugTransferInfo{
+			OwnerApp:   tr.ownerApp,
+			Direction:  tr.Direction,
+			State:      tr.State,
+			PeerAlias:  tr.PeerAlias,
+			FilesDone:  tr.FilesDone,
+			FilesTotal: tr.FilesTotal,
+			Percent:    tr.Percent,
+		}
 	}
+
+	peerCount := 0
+	if active {
+		peerCount = len(d.discovery.Peers())
+	}
+
+	return DebugSnapshot{
+		SharingActive:     active,
+		LocalIP:           localIP,
+		Port:              port,
+		PeerCount:         peerCount,
+		DiscoveryLeaseCnt: discCount,
+		ReceiveLease:      rcvInfo,
+		ActiveTransfer:    trInfo,
+		ConnectedClients:  clients,
+	}
+}
+
+func (d *Daemon) forceResetAllSessions(callerClientID string) {
+	d.mu.Lock()
+	revokedID := ""
+	if d.receiveLease != nil {
+		if d.receiveLease.timer != nil {
+			d.receiveLease.timer.Stop()
+		}
+		if d.receiveLease.OwnerClientID != callerClientID {
+			revokedID = d.receiveLease.OwnerClientID
+		}
+		d.receiveLease = nil
+	}
+	for _, t := range d.discoveryLeases {
+		if t != nil {
+			t.Stop()
+		}
+	}
+	d.discoveryLeases = map[string]*time.Timer{}
+	for cl := range d.clients {
+		cl.leases = map[string]struct{}{}
+	}
+	d.mu.Unlock()
+
+	if revokedID != "" {
+		d.sendEventToClient(revokedID, IPCResponse{
+			Type:   "receive_revoked",
+			OK:     true,
+			Reason: "reset",
+		})
+	}
+	d.proto.UpdateDeviceModel("BMW iDrive")
+	d.discovery.SetDeviceModel("BMW iDrive")
+	d.stopSessionLockedOuter()
 }
 
 func (d *Daemon) ensureNetworkUpLocked() error {
@@ -841,88 +1278,51 @@ func (d *Daemon) ensureNetworkUpLocked() error {
 	if err := d.discovery.Start(localIP); err != nil {
 		d.proto.StopServer()
 		_ = d.firewall.Disable()
-		return err
+		return fmt.Errorf("could not start discovery: %w", err)
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	d.sessionCancel = cancel
 	d.sharingActive = true
-	if d.idleTimer != nil {
-		d.idleTimer.Stop()
-		d.idleTimer = nil
-	}
-	go d.sessionWatchdog(ctx)
+	go d.firewallWatchLoop()
 	return nil
 }
 
-func (d *Daemon) sessionWatchdog(ctx context.Context) {
-	tick := time.NewTicker(1 * time.Second)
-	defer tick.Stop()
-	fwTick := 0
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-			fwTick++
-			d.mu.Lock()
-			if !d.sharingActive {
-				d.mu.Unlock()
-				return
-			}
-			// Pause countdown while bytes are actively transferring so large files never abort.
-			if d.transferActive && d.windowActive {
-				d.sharingUntil = d.sharingUntil.Add(1 * time.Second)
-			}
-			expired := d.windowActive && !d.transferActive && time.Now().After(d.sharingUntil) && len(d.oneshotLeases) == 0
-			shouldBroadcast := d.windowActive && !expired
-			d.mu.Unlock()
+func (d *Daemon) firewallWatchLoop() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
 
-			if expired {
-				log.Printf("sharing window expired; stopping network and clearing nft rules")
-				d.stopSessionLockedOuter()
-				return
-			}
-			// Re-verify firewall every 15s ONLY while active (resilience against firewalldz reload).
-			if fwTick%15 == 0 {
-				if err := d.firewall.Ensure(); err != nil {
-					log.Printf("firewall ensure warning: %v", err)
-				}
-			}
-			if shouldBroadcast {
-				d.BroadcastState()
-			}
+	for range ticker.C {
+		d.mu.Lock()
+		active := d.sharingActive
+		stopped := d.stopped
+		d.mu.Unlock()
+
+		if !active || stopped {
+			return
+		}
+		if err := d.firewall.Ensure(); err != nil {
+			log.Printf("firewall ensure warning: %v", err)
 		}
 	}
 }
 
 func (d *Daemon) stopSessionLockedOuter() {
 	d.mu.Lock()
-	if !d.sharingActive {
-		d.mu.Unlock()
-		_ = d.firewall.Disable()
-		return
-	}
+	wasActive := d.sharingActive
 	d.sharingActive = false
-	d.windowActive = false
-	d.oneshotLeases = map[string]struct{}{}
-	cancel := d.sessionCancel
-	d.sessionCancel = nil
+	d.transferActive = false
+	d.localIP = ""
 	d.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
+	if wasActive {
+		d.discovery.Stop()
+		d.proto.StopServer()
+		if err := d.firewall.Disable(); err != nil {
+			log.Printf("firewall disable warning: %v", err)
+		}
+		d.BroadcastState()
 	}
-	d.discovery.Stop()
-	d.proto.StopServer()
-	_ = d.firewall.Disable()
-
-	d.BroadcastState()
 	d.resetIdleTimer()
 }
 
-// resetIdleTimer schedules clean self-exit (exit 0) after idleExitDur when zero clients
-// are connected and no sharing session is active, ensuring 0% standby battery impact.
 func (d *Daemon) resetIdleTimer() {
 	if d.idleExitDur <= 0 {
 		return
@@ -936,18 +1336,17 @@ func (d *Daemon) resetIdleTimer() {
 		d.idleTimer.Stop()
 		d.idleTimer = nil
 	}
-	if len(d.clients) == 0 && !d.sharingActive && !d.transferActive {
-		d.idleTimer = time.AfterFunc(d.idleExitDur, func() {
-			d.mu.Lock()
-			idle := !d.stopped && len(d.clients) == 0 && !d.sharingActive && !d.transferActive
-			d.mu.Unlock()
-			if idle && d.onIdleExit != nil {
-				log.Printf("idle for %s with zero active sessions; exiting cleanly", d.idleExitDur)
-				d.onIdleExit()
-			}
-		})
+	if d.sharingActive || len(d.clients) > 0 {
+		return
 	}
+	d.idleTimer = time.AfterFunc(d.idleExitDur, func() {
+		d.mu.Lock()
+		idle := !d.stopped && !d.sharingActive && len(d.clients) == 0
+		cb := d.onIdleExit
+		d.mu.Unlock()
+		if idle && cb != nil {
+			log.Printf("idle for %s with zero active sessions; exiting cleanly", d.idleExitDur)
+			cb()
+		}
+	})
 }
-
-// Unused import safeguard for os if needed later.
-var _ = os.ErrNotExist
