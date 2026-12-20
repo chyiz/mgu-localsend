@@ -189,9 +189,9 @@ func TestNFTFirewallEnableEnsureDisable(t *testing.T) {
 
 func TestParseARPTable(t *testing.T) {
 	sample := `IP address       HW type     Flags       HW address            Mask     Device
-160.48.199.16    0x1         0x2         7c:fc:3c:b4:9c:ec     *        vlan73
-172.16.222.105   0x1         0x2         7e:26:ec:ff:fd:98     *        wlan_bridge
-172.16.222.106   0x1         0x2         1a:59:62:5d:e4:ab     *        wlan_bridge
+160.48.199.16    0x1         0x2         02:00:00:00:00:01     *        vlan73
+172.16.222.105   0x1         0x2         02:00:00:00:00:02     *        wlan_bridge
+172.16.222.106   0x1         0x2         02:00:00:00:00:03     *        wlan_bridge
 172.16.222.107   0x1         0x0         00:00:00:00:00:00     *        wlan_bridge
 `
 	ips := parseARPTable(sample, "wlan_bridge")
@@ -2651,6 +2651,58 @@ func TestDiscoveryBlocksDowngradeHijackAndRefusesHTTPPeers(t *testing.T) {
 	res := c.call(t, IPCRequest{Op: "send_file", PeerID: httpFP, Path: sample})
 	if res.OK || res.Status != 403 || res.Code != "insecure_peer" {
 		t.Fatalf("expected 403 insecure_peer sending to plain HTTP peer, got %+v", res)
+	}
+}
+
+func TestC12InputValidationMimeAndR10DisabledRoutes(t *testing.T) {
+	if got := guessMimeType("route.gpx"); got != "application/gpx+xml" {
+		t.Fatalf("guessMimeType(route.gpx) = %q, want application/gpx+xml", got)
+	}
+	if got := guessMimeType("config.xml"); got != "application/xml" {
+		t.Fatalf("guessMimeType(config.xml) = %q, want application/xml", got)
+	}
+
+	mn := newMemNet()
+	dir := t.TempDir()
+	d, cleanup := startTestDaemon(t, dir, &spyFirewall{}, mn, 54639, 0, nil)
+	defer cleanup()
+
+	c := newTestRPCClientAs(t, d, PeerIdentity{UID: 12305, GID: 12305, AppID: "localsend"})
+	defer c.Close()
+
+	sample := filepath.Join(dir, "oap", "oap_12305", "data", "a.txt")
+	_ = os.WriteFile(sample, []byte("hi"), 0o640)
+	if r := c.call(t, IPCRequest{Op: "send_file", PeerID: "", Path: sample}); r.OK || r.Status != 400 || r.Code != "invalid_request" {
+		t.Fatalf("expected 400 invalid_request for empty peerId, got %+v", r)
+	}
+
+	// Start server and verify R-10: web-upload and download endpoints remain disabled (404/403).
+	if r := c.call(t, IPCRequest{Op: "start_discovery", DurationSec: 60}); !r.OK {
+		t.Fatalf("start_discovery: %+v", r)
+	}
+	clientID, _ := LoadOrCreateIdentity(t.TempDir())
+	httpClient := newMemMTLSClient(t, clientID, mn)
+	base := "https://127.0.0.1:54639"
+
+	routes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/drop"},
+		{http.MethodPost, "/api/localgo/web-upload"},
+		{http.MethodPost, "/api/localgo/web-text"},
+		{http.MethodPost, "/api/localsend/v2/prepare-download"},
+	}
+	for _, rt := range routes {
+		req, _ := http.NewRequest(rt.method, base+rt.path, nil)
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s request failed: %v", rt.method, rt.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("expected %s %s disabled (403/404/405), got %d", rt.method, rt.path, resp.StatusCode)
+		}
 	}
 }
 

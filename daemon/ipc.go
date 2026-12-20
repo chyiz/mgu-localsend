@@ -313,11 +313,11 @@ func NewDaemon(iface string, port int, idleExitDur time.Duration, identity *Iden
 				Transfer: &tr,
 				Files:    delivered,
 			}
-			// Strictly unicast transfer_done to the owning IPC client (both inbound & outbound).
+			// Strictly unicast transfer_done to the owning IPC client (never broadcast private transfer metadata).
 			if tr.ownerClientID != "" {
 				d.sendEventToClient(tr.ownerClientID, ev)
 			} else {
-				d.broadcastEvent(ev)
+				dlog.Warnf("dropping unowned transfer_done id=%s direction=%s", tr.TransferID, tr.Direction)
 			}
 
 			if tr.Direction == "in" {
@@ -590,27 +590,6 @@ func (d *Daemon) sendEventToClient(clientID string, ev IPCResponse) {
 	}
 }
 
-func (d *Daemon) broadcastEvent(ev IPCResponse) {
-	raw, err := json.Marshal(ev)
-	if err != nil {
-		return
-	}
-	raw = append(raw, '\n')
-
-	d.mu.Lock()
-	clients := make([]*ipcClient, 0, len(d.clients))
-	for c := range d.clients {
-		if c.subscribe {
-			clients = append(clients, c)
-		}
-	}
-	d.mu.Unlock()
-
-	for _, c := range clients {
-		c.enqueueRaw(raw, ev.Type == "state")
-	}
-}
-
 const (
 	ipcWriteTimeout   = 2 * time.Second
 	ipcEnqueueTimeout = 250 * time.Millisecond
@@ -845,15 +824,18 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		return IPCResponse{OK: true, State: &st}
 
 	case "send_file":
+		if strings.TrimSpace(req.PeerID) == "" {
+			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "missing peerId"}
+		}
 		f, realPath, info, err := d.resolver.OpenReadableFile(c.peer, req.Path, true)
 		if err != nil {
-			return IPCResponse{OK: false, Status: 403, Error: err.Error()}
+			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: err.Error()}
 		}
-		name := req.Title
-		if name == "" {
-			name = filepath.Base(realPath)
+		name := filepath.Base(realPath)
+		if strings.TrimSpace(req.Title) != "" {
+			name = sanitizeFileName(req.Title)
 		}
-		return d.handleSend(c, req.PeerID, []SendSpec{{
+		return d.handleSend(c, strings.TrimSpace(req.PeerID), []SendSpec{{
 			Path:     realPath,
 			File:     f,
 			Size:     info.Size(),
@@ -863,11 +845,14 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		}})
 
 	case "send_multiple_files":
+		if strings.TrimSpace(req.PeerID) == "" {
+			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "missing peerId"}
+		}
 		if len(req.Files) == 0 {
-			return IPCResponse{OK: false, Status: 400, Error: "no files selected"}
+			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "no files selected"}
 		}
 		if len(req.Files) > maxSendBatchFiles {
-			return IPCResponse{OK: false, Status: 400, Error: fmt.Sprintf("too many files in one transfer (max %d)", maxSendBatchFiles)}
+			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: fmt.Sprintf("too many files in one transfer (max %d)", maxSendBatchFiles)}
 		}
 		specs := make([]SendSpec, 0, len(req.Files))
 		seen := make(map[string]struct{}, len(req.Files))
@@ -875,16 +860,16 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 			f, realPath, info, err := d.resolver.OpenReadableFile(c.peer, item.Path, true)
 			if err != nil {
 				closeSendSpecs(specs)
-				return IPCResponse{OK: false, Status: 403, Error: err.Error()}
+				return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: err.Error()}
 			}
 			if _, dup := seen[realPath]; dup {
 				_ = f.Close()
 				continue
 			}
 			seen[realPath] = struct{}{}
-			name := item.Title
-			if name == "" {
-				name = filepath.Base(realPath)
+			name := filepath.Base(realPath)
+			if strings.TrimSpace(item.Title) != "" {
+				name = sanitizeFileName(item.Title)
 			}
 			specs = append(specs, SendSpec{
 				Path:     realPath,
@@ -896,9 +881,9 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 			})
 		}
 		if len(specs) == 0 {
-			return IPCResponse{OK: false, Status: 400, Error: "no files selected"}
+			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "no files selected"}
 		}
-		return d.handleSend(c, req.PeerID, specs)
+		return d.handleSend(c, strings.TrimSpace(req.PeerID), specs)
 
 	case "set_alias":
 		if req.Alias == nil {
@@ -1261,8 +1246,11 @@ func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCRe
 		}
 	}()
 
+	if strings.TrimSpace(peerID) == "" {
+		return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "missing peerId"}
+	}
 	if _, activeTr := d.proto.SnapshotStatus(); activeTr != nil {
-		return IPCResponse{OK: false, Status: 409, Error: "Another transfer is currently in progress"}
+		return IPCResponse{OK: false, Status: 409, Code: "busy", Error: "Another transfer is currently in progress"}
 	}
 
 	var sendLeaseID string
@@ -1281,20 +1269,14 @@ func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCRe
 		}
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			if _, ok := d.discovery.GetPeer(peerID); ok || (peerID == "" && len(d.discovery.Peers()) > 0) {
+			if _, ok := d.discovery.GetPeer(peerID); ok {
 				break
 			}
 			time.Sleep(150 * time.Millisecond)
 		}
 	}
 
-	var peer PeerInfo
-	var ok bool
-	if peerID != "" {
-		peer, ok = d.discovery.GetPeer(peerID)
-	} else if peers := d.discovery.Peers(); len(peers) == 1 {
-		peer, ok = peers[0], true
-	}
+	peer, ok := d.discovery.GetPeer(peerID)
 	if !ok {
 		if sendLeaseID != "" {
 			d.releaseDiscoveryLease(c, sendLeaseID)

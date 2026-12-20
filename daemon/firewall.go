@@ -49,8 +49,12 @@ func execNFT(stdin string, args ...string) (string, error) {
 }
 
 // NFTFirewall inserts and cleans up scoped rules in the BMW MGU's `table ip filter`.
-// Both input and output chains on MGU end in `jump logblocked` (drop), so on-demand
-// rules are inserted at the top of both chains solely for wlan_bridge + port 53317 + IGMP.
+// Both input and output chains on MGU end in `jump logblocked` (drop), while stock
+// stateful rules (`ct state { established, related } accept`, handles 88 & 143 on MGU)
+// already permit return traffic for initiated connections. On-demand rules are inserted
+// at the top of both chains solely for wlan_bridge + the LocalSend port (53317) + IGMP.
+// Peers must use the default LocalSend port 53317 because outbound discovery and transfer
+// rules are intentionally scoped to that port.
 type NFTFirewall struct {
 	mu    sync.Mutex
 	iface string

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"mime"
 	"os"
 	"path"
 	"path/filepath"
@@ -410,11 +411,14 @@ func sanitizeFileName(name string) string {
 }
 
 func guessMimeType(name string) string {
-	switch strings.ToLower(filepath.Ext(name)) {
+	ext := strings.ToLower(filepath.Ext(name))
+	switch ext {
 	case ".json", ".jsonl":
 		return "application/json"
-	case ".gpx", ".xml":
+	case ".gpx":
 		return "application/gpx+xml"
+	case ".xml":
+		return "application/xml"
 	case ".txt", ".log", ".csv":
 		return "text/plain"
 	case ".png":
@@ -430,6 +434,14 @@ func guessMimeType(name string) string {
 	case ".tgz", ".gz":
 		return "application/gzip"
 	default:
+		if ext != "" {
+			if mt := mime.TypeByExtension(ext); mt != "" {
+				if idx := strings.IndexByte(mt, ';'); idx > 0 {
+					mt = strings.TrimSpace(mt[:idx])
+				}
+				return mt
+			}
+		}
 		return "application/octet-stream"
 	}
 }

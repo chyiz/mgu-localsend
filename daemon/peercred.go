@@ -73,7 +73,7 @@ func (r *PeerResolver) Identify(conn *net.UnixConn) (PeerIdentity, error) {
 	p := PeerIdentity{
 		UID:    uid,
 		GID:    gid,
-		Groups: readPeerGroups(pid, gid),
+		Groups: readPeerGroups(conn, pid, gid),
 		PID:    pid,
 	}
 	if uid == 0 {

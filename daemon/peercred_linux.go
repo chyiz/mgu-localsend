@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -32,14 +33,30 @@ func getPeerCred(conn *net.UnixConn) (uid, gid, pid int, err error) {
 	return int(ucred.Uid), int(ucred.Gid), int(ucred.Pid), nil
 }
 
-// readPeerGroups reads the caller process's supplementary GIDs from /proc/<pid>/status
-// (always including primaryGID) so POSIX DAC & ACL read checks match kernel enforcement.
-func readPeerGroups(pid, primaryGID int) []int {
+// readPeerGroups retrieves the peer's supplementary GIDs via kernel SO_PEERGROUPS on the
+// Unix socket (avoiding /proc PID-reuse races), falling back to /proc/<pid>/status only when
+// SO_PEERGROUPS is unsupported. Always includes primaryGID when >= 0.
+func readPeerGroups(conn *net.UnixConn, pid, primaryGID int) []int {
 	seen := map[int]struct{}{}
 	out := make([]int, 0, 8)
-	if primaryGID >= 0 {
-		seen[primaryGID] = struct{}{}
-		out = append(out, primaryGID)
+	addGroup := func(g int) {
+		if g < 0 {
+			return
+		}
+		if _, ok := seen[g]; !ok {
+			seen[g] = struct{}{}
+			out = append(out, g)
+		}
+	}
+	addGroup(primaryGID)
+
+	if conn != nil {
+		if gids, ok := getPeerGroupsSockopt(conn); ok {
+			for _, g := range gids {
+				addGroup(g)
+			}
+			return out
+		}
 	}
 	if pid <= 0 {
 		return out
@@ -54,16 +71,55 @@ func readPeerGroups(pid, primaryGID int) []int {
 		}
 		fields := strings.Fields(strings.TrimPrefix(line, "Groups:"))
 		for _, f := range fields {
-			if g, err := strconv.Atoi(f); err == nil && g >= 0 {
-				if _, ok := seen[g]; !ok {
-					seen[g] = struct{}{}
-					out = append(out, g)
-				}
+			if g, err := strconv.Atoi(f); err == nil {
+				addGroup(g)
 			}
 		}
 		break
 	}
 	return out
+}
+
+func getPeerGroupsSockopt(conn *net.UnixConn) ([]int, bool) {
+	rawConn, err := conn.SyscallConn()
+	if err != nil {
+		return nil, false
+	}
+	var groups []int
+	var supported bool
+	_ = rawConn.Control(func(fd uintptr) {
+		buf := make([]uint32, 64)
+		for attempt := 0; attempt < 2; attempt++ {
+			optLen := uint32(len(buf) * 4)
+			_, _, errno := syscall.Syscall6(
+				syscall.SYS_GETSOCKOPT,
+				fd,
+				syscall.SOL_SOCKET,
+				unix.SO_PEERGROUPS,
+				uintptr(unsafe.Pointer(&buf[0])),
+				uintptr(unsafe.Pointer(&optLen)),
+				0,
+			)
+			if errno == syscall.ERANGE && attempt == 0 && optLen > 0 && optLen <= 65536 {
+				buf = make([]uint32, (optLen+3)/4)
+				continue
+			}
+			if errno != 0 {
+				return
+			}
+			count := int(optLen / 4)
+			if count > len(buf) {
+				count = len(buf)
+			}
+			groups = make([]int, 0, count)
+			for i := 0; i < count; i++ {
+				groups = append(groups, int(buf[i]))
+			}
+			supported = true
+			return
+		}
+	})
+	return groups, supported
 }
 
 func parsePosixACLXattr(buf []byte, n int) ([]posixACLEntry, bool) {
