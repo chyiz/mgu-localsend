@@ -27,10 +27,39 @@ jobs:
         with:
           go-version-file: daemon/go.mod
 
-      - name: Run Go & JS tests, package build, and ES2017 check
+      - name: Check Go formatting and static analysis
+        run: |
+          test -z "$(gofmt -l daemon)"
+          go -C daemon vet ./...
+          go -C daemon vet -tags headless ./...
+          go install honnef.co/go/tools/cmd/staticcheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          (cd daemon && staticcheck ./... && staticcheck -tags headless ./...)
+          (cd daemon && govulncheck ./...)
+
+      - name: Run Go unit and race tests (default & headless)
         run: |
           go -C daemon test -v -race ./...
+          go -C daemon test -tags headless -v -race ./...
+
+      - name: Build host and target headless binaries and verify zero TUI deps
+        run: |
+          make -C daemon host
+          make -C daemon target
+          tui_deps=$(go version -m daemon/build/target/mgu-localsend | grep -cE 'charmbracelet|atotto/clipboard|vbauerster/mpb' || true)
+          test "$tui_deps" -eq 0
+
+      - name: Run JS unit tests (Node 20) and cross-language integration test
+        run: |
           node test/run_tests.js
+          MGU_LOCALSEND_BIN="$PWD/daemon/build/host/mgu-localsend" node test/test_integration.js
+
+      - name: Run JS unit tests on Node 8.16.2 (BMW MGU runtime parity)
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work node:8.16.2-alpine sh -c "node -v && node test/run_tests.js"
+
+      - name: Build MGU Store packages and run ES2017 syntax gate
+        run: |
           python3 scripts/build_app.py --omit-sdk localsend
-          node vendor/mgu-kit/tools/check_es2017.js apps/localsend/*.js dist/localsend/source/javascript/kit/*.js
+          node vendor/mgu-kit/tools/check_es2017.js apps/localsend/*.js client/*.js test/*.js dist/localsend/source/javascript/kit/*.js
           node scripts/pack_tool.js

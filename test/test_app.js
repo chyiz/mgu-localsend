@@ -17,6 +17,20 @@ function flushMicrotasks() {
     return new Promise(function (resolve) { setImmediate(resolve); });
 }
 
+function rmrfSync(target) {
+    if (!target || !fs.existsSync(target)) return;
+    var st = fs.lstatSync(target);
+    if (st.isDirectory() && !st.isSymbolicLink()) {
+        var entries = fs.readdirSync(target);
+        for (var i = 0; i < entries.length; i++) {
+            rmrfSync(path.join(target, entries[i]));
+        }
+        fs.rmdirSync(target);
+    } else {
+        fs.unlinkSync(target);
+    }
+}
+
 function createMockUI() {
     var handlers = {};
     var visHandlers = [];
@@ -703,7 +717,7 @@ async function run() {
         assert.strictEqual(ctrl.hasActiveSession(), false);
         ok('onVehicleSleep stops active receive session immediately');
     } finally {
-        fs.rmSync(sandboxRoot, { recursive: true, force: true });
+        rmrfSync(sandboxRoot);
     }
 
     // 10. toolbar_icon.js updates ToolbarIcon in-place via static ResourceId or dynamic ResourceBundle handles
@@ -711,7 +725,7 @@ async function run() {
     try {
         var resDir = path.join(tmpRoot, 'res');
         var ramDir = path.join(tmpRoot, 'ram');
-        fs.mkdirSync(resDir, { recursive: true });
+        mkdirpSync(resDir);
         fs.writeFileSync(path.join(resDir, 'tab_send_active.png'), Buffer.from('PNGDATA'));
         fs.writeFileSync(path.join(resDir, 'tab_receive.png'), Buffer.from('PNGDATA2'));
 
@@ -768,7 +782,7 @@ async function run() {
         assert.strictEqual(destroyed.length, 1);
         ok('toolbar_icon.js handles static ResourceId, dynamic Asset fallback, caching, and cleanup');
     } finally {
-        fs.rmSync(tmpRoot, { recursive: true, force: true });
+        rmrfSync(tmpRoot);
     }
 
     console.log('test_app.js: ' + passed + ' passed');

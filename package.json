@@ -10,6 +10,7 @@
     "build": "node scripts/build_all.js",
     "test:go": "go -C daemon test -v -race ./...",
     "test:js": "node test/run_tests.js",
+    "test:integration": "node test/test_integration.js",
     "test": "npm run test:go && npm run test:js"
   }
 }
