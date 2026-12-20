@@ -307,34 +307,6 @@ func (d *Discovery) probeUnicastPeer(ipStr string, port int) {
 	}
 }
 
-// ProbePeer proactively queries one peer IP:port via HTTP /register (useful for tests & manual probes).
-func (d *Discovery) ProbePeer(proto, ipStr string, port int) error {
-	ip := net.ParseIP(ipStr)
-	if ip == nil {
-		return fmt.Errorf("invalid ip %q", ipStr)
-	}
-	d.mu.RLock()
-	httpDisc := d.httpDisc
-	d.mu.RUnlock()
-	if httpDisc == nil {
-		return fmt.Errorf("discovery not active")
-	}
-	// Refresh our DTO in case alias changed.
-	httpCfg := &lgdisc.HTTPDiscoveryConfig{
-		RequestTimeout: 2500 * time.Millisecond,
-		DialContext:    d.dialContext,
-	}
-	hd := lgdisc.NewHTTPDiscovery(httpCfg, d.buildRegisterDto(), nil, lglogging.NewQuiet())
-	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-	defer cancel()
-	dev, err := hd.RegisterWithDevice(ctx, ip, port, proto)
-	if err != nil {
-		return err
-	}
-	d.RecordDevice(dev)
-	return nil
-}
-
 // RecordDevice records a peer discovered via localgo multicast or HTTP /register.
 func (d *Discovery) RecordDevice(dev *lgmodel.Device) (PeerInfo, bool) {
 	if dev == nil {

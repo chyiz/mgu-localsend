@@ -8,6 +8,15 @@ import (
 	"time"
 )
 
+// Lock ordering across daemon components:
+//
+//	Daemon.mu -> ProtocolEngine.mu -> Discovery.mu / SettingsStore.mu
+//
+// Locks are never acquired in reverse order. External hooks and callbacks
+// (OnStateChange, OnTransferActive, OnTransferDone, ResolveReceivePolicy,
+// firewall commands, and network startup/teardown) are always invoked with
+// locks released so blocking I/O cannot deadlock or stall IPC dispatch.
+
 // Daemon coordinates on-demand LocalSend sessions, firewall rules, per-app receive leases, and Unix socket IPC.
 type Daemon struct {
 	mu          sync.Mutex
@@ -52,7 +61,7 @@ type Daemon struct {
 }
 
 // NewDaemon wires together identity, settings, storage, firewall, discovery, and protocol.
-// Importantly, NO network port or nftables rule is opened at construction time.
+// No network listener or firewall rule is opened until a client requests an active session.
 func NewDaemon(iface string, port int, idleExitDur time.Duration, identity *Identity, settings *SettingsStore, storage *Storage, fw Firewall, resolver *PeerResolver, onIdleExit func()) *Daemon {
 	d := &Daemon{
 		iface:           iface,

@@ -28,7 +28,6 @@ type ipcClient struct {
 	closeOnce   sync.Once
 	leases      map[string]struct{} // discovery/send lease IDs held by this client
 	aliasTimes  []time.Time         // sliding 60s window of persisted alias mutations
-	subscribe   bool
 }
 
 // ServeUnix accepts client connections on ln until ctx is cancelled.
@@ -72,13 +71,13 @@ func (d *Daemon) SnapshotForClient(c *ipcClient) DaemonState {
 	if c != nil && len(c.leases) > 0 {
 		discovering = true
 	}
-	receiveOwner := "none"
+	receiveOwner := ReceiveOwnerNone
 	receiving := false
 	draining := false
 	rem := 0
 	if d.receiveLease != nil {
 		if clientID != "" && d.receiveLease.OwnerClientID == clientID {
-			receiveOwner = "self"
+			receiveOwner = ReceiveOwnerSelf
 			draining = d.receiveLease.Draining
 			receiving = !d.receiveLease.Draining
 			if receiving {
@@ -87,7 +86,7 @@ func (d *Daemon) SnapshotForClient(c *ipcClient) DaemonState {
 				}
 			}
 		} else {
-			receiveOwner = "other"
+			receiveOwner = ReceiveOwnerOther
 		}
 	}
 	d.mu.Unlock()
@@ -140,17 +139,15 @@ func (d *Daemon) SnapshotForClient(c *ipcClient) DaemonState {
 	}
 }
 
-// BroadcastState schedules a coalesced per-client state snapshot push for every subscribed client.
+// BroadcastState schedules a coalesced per-client state snapshot push for every connected client.
 // Snapshots are constructed in each client's writeLoop right before transmission so bursts never
 // drop the latest state or starve replies / transfer_done events.
 func (d *Daemon) BroadcastState() {
 	d.mu.Lock()
 	for c := range d.clients {
-		if c.subscribe {
-			select {
-			case c.stateNotify <- struct{}{}:
-			default:
-			}
+		select {
+		case c.stateNotify <- struct{}{}:
+		default:
 		}
 	}
 	d.mu.Unlock()
@@ -166,7 +163,7 @@ func (d *Daemon) sendEventToClient(clientID string, ev IPCResponse) {
 	d.mu.Lock()
 	var target *ipcClient
 	for c := range d.clients {
-		if c.id == clientID && c.subscribe {
+		if c.id == clientID {
 			target = c
 			break
 		}
@@ -321,11 +318,10 @@ func (d *Daemon) ServeConn(conn net.Conn, peer PeerIdentity) {
 		conn:        conn,
 		peer:        peer,
 		connectedAt: time.Now().UnixMilli(),
-		sendCh:      make(chan ipcOutbound, 32),
+		sendCh:      make(chan ipcOutbound, ipcWriteQueueSize),
 		stateNotify: make(chan struct{}, 1),
 		doneCh:      make(chan struct{}),
 		leases:      map[string]struct{}{},
-		subscribe:   true,
 	}
 	go client.writeLoop()
 

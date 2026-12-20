@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +18,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	lgdisc "github.com/bethropolis/localgo/pkg/discovery"
+	lglogging "github.com/bethropolis/localgo/pkg/logging"
 )
 
 type spyFirewall struct {
@@ -511,4 +516,49 @@ func (c *testRPCClient) call(t *testing.T, req IPCRequest) IPCResponse {
 			return resp
 		}
 	}
+}
+
+// ProbePeer proactively queries one peer IP:port via HTTP /register for deterministic tests.
+func (d *Discovery) ProbePeer(proto, ipStr string, port int) error {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return fmt.Errorf("invalid ip %q", ipStr)
+	}
+	d.mu.RLock()
+	httpDisc := d.httpDisc
+	d.mu.RUnlock()
+	if httpDisc == nil {
+		return fmt.Errorf("discovery not active")
+	}
+	httpCfg := &lgdisc.HTTPDiscoveryConfig{
+		RequestTimeout: 2500 * time.Millisecond,
+		DialContext:    d.dialContext,
+	}
+	hd := lgdisc.NewHTTPDiscovery(httpCfg, d.buildRegisterDto(), nil, lglogging.NewQuiet())
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	dev, err := hd.RegisterWithDevice(ctx, ip, port, proto)
+	if err != nil {
+		return err
+	}
+	d.RecordDevice(dev)
+	return nil
+}
+
+// SendFiles invokes sendFilesInternal directly for unit tests.
+func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []SendSpec, ownerClientID ...string) (ActiveTransfer, error) {
+	ownerID := ""
+	if len(ownerClientID) > 0 {
+		ownerID = ownerClientID[0]
+	}
+	return p.sendFilesInternal(ctx, peer, specs, ownerID, "", nil)
+}
+
+// peerCertFingerprint returns uppercase SHA-256 of the TLS peer certificate if presented.
+func peerCertFingerprint(r *http.Request) string {
+	if r == nil || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
+	return strings.ToUpper(hex.EncodeToString(sum[:]))
 }

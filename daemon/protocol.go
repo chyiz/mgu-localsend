@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -782,7 +780,7 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 		return
 	}
 
-	// Strictly require an active (non-draining) Receive Lease!
+	// Require an active, non-draining receive lease before accepting uploads.
 	var policy *ReceivePolicy
 	if p.hooks.ResolveReceivePolicy != nil {
 		policy = p.hooks.ResolveReceivePolicy()
@@ -1152,16 +1150,6 @@ func (p *ProtocolEngine) clearInboundIfMatching(id string) {
 	}
 }
 
-// SendFiles sends one or more local files to a discovered peer using localgo's SendToDevice
-// (full LocalSend v2.2 mTLS client cert, fingerprint pinning, SHA-256 verification, retries, and /cancel).
-func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []SendSpec, ownerClientID ...string) (ActiveTransfer, error) {
-	ownerID := ""
-	if len(ownerClientID) > 0 {
-		ownerID = ownerClientID[0]
-	}
-	return p.sendFilesInternal(ctx, peer, specs, ownerID, "", nil)
-}
-
 type armResult struct {
 	status     int
 	code       string
@@ -1185,7 +1173,7 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 		return ActiveTransfer{}, err
 	}
 	if !strings.EqualFold(peer.Protocol, "https") {
-		err := fmt.Errorf("Encryption must be enabled on the receiving device")
+		err := fmt.Errorf("encryption must be enabled on the receiving device")
 		signalArmed(403, "insecure_peer", "", err)
 		return ActiveTransfer{}, err
 	}
@@ -1446,15 +1434,6 @@ func (p *ProtocolEngine) notifyTransferActive(active bool, ownerClientID, direct
 	if p.hooks.OnTransferActive != nil {
 		p.hooks.OnTransferActive(active, ownerClientID, direction)
 	}
-}
-
-// peerCertFingerprint returns uppercase SHA-256 of the TLS peer certificate if presented (used in tests).
-func peerCertFingerprint(r *http.Request) string {
-	if r == nil || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		return ""
-	}
-	sum := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
-	return strings.ToUpper(hex.EncodeToString(sum[:]))
 }
 
 func firstNonEmpty(vals ...string) string {

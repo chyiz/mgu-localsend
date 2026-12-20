@@ -96,7 +96,7 @@ func (r *PeerResolver) lookupAppID(uid int) string {
 	}
 	mgrUID := r.MainAppUID
 	if mgrUID <= 0 {
-		mgrUID = 12201
+		mgrUID = DefaultMainAppUID
 	}
 	appsDir := filepath.Join(oapRoot, fmt.Sprintf("oap_%d", mgrUID), "data", "apps")
 	entries, err := os.ReadDir(appsDir)

@@ -10,6 +10,51 @@ var DaemonVersion = "dev"
 // DaemonAPIVersion is the integer IPC wire contract version advertised on ping and state.
 const DaemonAPIVersion = 1
 
+// Typed wire constants for transfer states, directions, receive ownership, and IPC ops.
+const (
+	DirectionIn  = "in"
+	DirectionOut = "out"
+
+	TransferStateWaiting   = "waiting"
+	TransferStateActive    = "transferring"
+	TransferStateDone      = "done"
+	TransferStateCancelled = "cancelled"
+	TransferStateError     = "error"
+	TransferStatePartial   = "partial"
+
+	ReceiveOwnerNone  = "none"
+	ReceiveOwnerSelf  = "self"
+	ReceiveOwnerOther = "other"
+
+	OpPing              = "ping"
+	OpState             = "state"
+	OpStartDiscovery    = "start_discovery"
+	OpStopDiscovery     = "stop_discovery"
+	OpRefreshPeers      = "refresh_peers"
+	OpStartReceive      = "start_receive"
+	OpStopReceive       = "stop_receive"
+	OpRespondIncoming   = "respond_incoming"
+	OpCancelTransfer    = "cancel_transfer"
+	OpSendFile          = "send_file"
+	OpSendMultipleFiles = "send_multiple_files"
+	OpSetAlias          = "set_alias"
+	OpNewRandomName     = "new_random_name"
+	OpSetAutoAccept     = "set_auto_accept"
+	OpForgetTrusted     = "forget_trusted"
+	OpDebugStatus       = "debug_status"
+	OpDebugForceReset   = "debug_force_reset"
+	OpSetDebugLog       = "set_debug_log"
+	OpDebugGetLog       = "debug_get_log"
+
+	DefaultMainAppUID   = 12201
+	minLeaseDurationSec = 15
+	maxLeaseDurationSec = 600
+	sendLeaseShortDur   = 90 * time.Second
+	sendLeaseBatchDur   = 600 * time.Second
+	sendPeerWaitTimeout = 3 * time.Second
+	ipcWriteQueueSize   = 32
+)
+
 var daemonCapabilities = []string{
 	"send_multi",
 	"receive_exclusive",

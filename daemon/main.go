@@ -57,7 +57,7 @@ func main() {
 
 	resolver := &PeerResolver{
 		OAPRoot:       *oapRoot,
-		MainAppUID:    12201,
+		MainAppUID:    DefaultMainAppUID,
 		USBRoot:       *usbRoot,
 		DaemonDataDir: *dataDir,
 	}
@@ -116,7 +116,7 @@ func openUnixListener(sockPath string) (*net.UnixListener, bool, error) {
 					_ = ln.Close()
 					return nil, false, fmt.Errorf("systemd fd 3 is not a unix socket")
 				}
-				// Do NOT unlink systemd's socket on close!
+				// Preserve systemd's socket path when closing the adopted listener.
 				uln.SetUnlinkOnClose(false)
 				return uln, true, nil
 			}

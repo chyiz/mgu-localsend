@@ -37,11 +37,11 @@ func clampDurationSec(sec, defSec int) int {
 	if sec <= 0 {
 		sec = defSec
 	}
-	if sec < 15 {
-		sec = 15
+	if sec < minLeaseDurationSec {
+		sec = minLeaseDurationSec
 	}
-	if sec > 600 {
-		sec = 600
+	if sec > maxLeaseDurationSec {
+		sec = maxLeaseDurationSec
 	}
 	return sec
 }
@@ -74,7 +74,7 @@ func normalizeExtensions(exts []string) []string {
 
 func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 	switch req.Op {
-	case "ping":
+	case OpPing:
 		st := d.SnapshotForClient(c)
 		return IPCResponse{
 			OK:           true,
@@ -85,11 +85,11 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 			State:        &st,
 		}
 
-	case "state":
+	case OpState:
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
-	case "start_discovery":
+	case OpStartDiscovery:
 		dur := time.Duration(clampDurationSec(req.DurationSec, DefaultDiscoverySec)) * time.Second
 		if err := d.acquireDiscoveryLease(c, "disc_"+c.id, dur); err != nil {
 			return IPCResponse{OK: false, Status: 503, Code: "network_unavailable", Error: err.Error()}
@@ -97,29 +97,29 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
-	case "stop_discovery":
+	case OpStopDiscovery:
 		d.releaseDiscoveryLease(c, "disc_"+c.id)
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
-	case "refresh_peers":
+	case OpRefreshPeers:
 		d.mu.Lock()
 		active := d.sharingActive
 		d.mu.Unlock()
 		if !active {
-			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "Start discovery or receiving first to search for nearby devices"}
+			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "start discovery or receiving before refreshing peers"}
 		}
 		go d.discovery.TriggerRefresh()
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
-	case "start_receive":
+	case OpStartReceive:
 		return d.handleStartReceive(c, req)
 
-	case "stop_receive":
+	case OpStopReceive:
 		return d.handleStopReceive(c, req.IfIdle)
 
-	case "respond_incoming":
+	case OpRespondIncoming:
 		if status, err := d.proto.RespondIncoming(c.id, req.TransferID, req.Accept, req.Trust); err != nil {
 			code := "invalid_request"
 			if status == 403 {
@@ -134,7 +134,7 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
-	case "cancel_transfer":
+	case OpCancelTransfer:
 		if status, err := d.proto.CancelTransferForClient(c.id); err != nil {
 			code := "internal"
 			if status == 403 {
@@ -145,7 +145,7 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
-	case "send_file":
+	case OpSendFile:
 		if strings.TrimSpace(req.PeerID) == "" {
 			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "missing peerId"}
 		}
@@ -166,7 +166,7 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 			MimeType: req.MimeType,
 		}})
 
-	case "send_multiple_files":
+	case OpSendMultipleFiles:
 		if strings.TrimSpace(req.PeerID) == "" {
 			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "missing peerId"}
 		}
@@ -207,7 +207,7 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		}
 		return d.handleSend(c, strings.TrimSpace(req.PeerID), specs)
 
-	case "set_alias":
+	case OpSetAlias:
 		if req.Alias == nil {
 			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "missing alias"}
 		}
@@ -230,7 +230,7 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
-	case "new_random_name":
+	case OpNewRandomName:
 		if !c.allowAliasMutation(time.Now()) {
 			return IPCResponse{OK: false, Status: 429, Code: "rate_limited", Error: "too many alias changes; please wait"}
 		}
@@ -243,7 +243,7 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
-	case "set_auto_accept":
+	case OpSetAutoAccept:
 		if req.AutoAccept == nil {
 			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "missing autoAcceptTrusted"}
 		}
@@ -254,7 +254,7 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
-	case "forget_trusted":
+	case OpForgetTrusted:
 		if err := d.settings.ForgetDeviceForApp(c.peer.AppID, req.Fingerprint); err != nil {
 			return IPCResponse{OK: false, Status: 500, Code: "internal", Error: err.Error()}
 		}
@@ -262,16 +262,16 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
-	case "debug_status":
+	case OpDebugStatus:
 		if !isDebugAuthorized(c.peer) {
-			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: "Diagnostics access is restricted to MGU LocalSend"}
+			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: "diagnostics access restricted"}
 		}
 		dbg := d.buildDebugSnapshot()
 		return IPCResponse{OK: true, Debug: &dbg}
 
-	case "debug_force_reset":
+	case OpDebugForceReset:
 		if !isDebugAuthorized(c.peer) {
-			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: "Diagnostics access is restricted to MGU LocalSend"}
+			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: "diagnostics access restricted"}
 		}
 		dlog.Warnf("debug_force_reset invoked by app=%s uid=%d", c.peer.AppID, c.peer.UID)
 		d.forceResetAllSessions(c.id)
@@ -279,9 +279,9 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Seq: st.Seq, Debug: &dbg, State: &st}
 
-	case "set_debug_log":
+	case OpSetDebugLog:
 		if !isDebugAuthorized(c.peer) {
-			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: "Diagnostics access is restricted to MGU LocalSend"}
+			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: "diagnostics access restricted"}
 		}
 		if req.DebugLog == nil {
 			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "missing debugLog"}
@@ -296,9 +296,9 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, Seq: st.Seq, Debug: &dbg, State: &st}
 
-	case "debug_get_log":
+	case OpDebugGetLog:
 		if !isDebugAuthorized(c.peer) {
-			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: "Diagnostics access is restricted to MGU LocalSend"}
+			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: "diagnostics access restricted"}
 		}
 		return IPCResponse{OK: true, LogText: dlog.ReadTail(daemonLogDefaultTailB)}
 
@@ -477,14 +477,14 @@ func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCRe
 
 	if !wasActive {
 		sendLeaseID = "send_" + randomID(4)
-		leaseDur := 90 * time.Second
+		leaseDur := sendLeaseShortDur
 		if len(specs) > 1 {
-			leaseDur = 600 * time.Second
+			leaseDur = sendLeaseBatchDur
 		}
 		if err := d.acquireDiscoveryLease(c, sendLeaseID, leaseDur); err != nil {
 			return IPCResponse{OK: false, Status: 503, Code: "network_unavailable", Error: err.Error()}
 		}
-		waitCtx, waitCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), sendPeerWaitTimeout)
 		if c != nil {
 			go func() {
 				select {
@@ -503,13 +503,13 @@ func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCRe
 		if sendLeaseID != "" {
 			d.releaseDiscoveryLease(c, sendLeaseID)
 		}
-		return IPCResponse{OK: false, Status: 404, Code: "peer_unavailable", Error: "Device is no longer available"}
+		return IPCResponse{OK: false, Status: 404, Code: "peer_unavailable", Error: "peer is no longer available"}
 	}
 	if !strings.EqualFold(peer.Protocol, "https") {
 		if sendLeaseID != "" {
 			d.releaseDiscoveryLease(c, sendLeaseID)
 		}
-		return IPCResponse{OK: false, Status: 403, Code: "insecure_peer", Error: "Encryption must be enabled on the receiving device"}
+		return IPCResponse{OK: false, Status: 403, Code: "insecure_peer", Error: "encryption must be enabled on the receiving device"}
 	}
 
 	armedCh := make(chan armResult, 1)
