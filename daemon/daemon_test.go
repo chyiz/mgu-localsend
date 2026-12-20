@@ -803,7 +803,26 @@ func TestExclusiveReceivePreemptionLockoutDrainingAndDiagnostics(t *testing.T) {
 		t.Fatalf("expected 403 when non-owner calls cancel_transfer on pending prompt, got %+v", bad)
 	}
 
-	// 2. Preemption when idle (no accepted transfer active): App2 calling start_receive preempts App1!
+	// 2. While App1 has a waiting incoming prompt, App2 must NOT preempt (409).
+	if blocked := connApp2.call(t, IPCRequest{
+		Op:          "start_receive",
+		DurationSec: 300,
+		DestSubdir:  "traces",
+		AppName:     "Hybrid Capture",
+	}); blocked.OK || blocked.Status != 409 {
+		t.Fatalf("expected 409 when App2 tries to preempt App1's pending prompt, got %+v", blocked)
+	}
+	// Empty transferId in respond_incoming must be rejected with 400.
+	if emptyRes := connApp1.call(t, IPCRequest{Op: "respond_incoming", Accept: false}); emptyRes.OK || emptyRes.Status != 400 {
+		t.Fatalf("expected 400 for empty transferId, got %+v", emptyRes)
+	}
+	// Once App1 declines the pending prompt (window is idle again), App2 can preempt App1!
+	if dec := connApp1.call(t, IPCRequest{Op: "respond_incoming", TransferID: pendID1, Accept: false}); !dec.OK {
+		t.Fatalf("App1 decline failed: %+v", dec)
+	}
+	if code := <-prepErrCh; code != http.StatusForbidden {
+		t.Fatalf("expected declined pending /prepare-upload to return 403, got %d", code)
+	}
 	drainEvents(evsApp1)
 	r2 := connApp2.call(t, IPCRequest{
 		Op:          "start_receive",
@@ -815,9 +834,6 @@ func TestExclusiveReceivePreemptionLockoutDrainingAndDiagnostics(t *testing.T) {
 		t.Fatalf("App2 preemptive start_receive failed: %+v", r2)
 	}
 	waitRevokedEvent(t, evsApp1, "preempted")
-	if code := <-prepErrCh; code != http.StatusForbidden {
-		t.Fatalf("expected preempted pending /prepare-upload to return 403, got %d", code)
-	}
 
 	// 3. Active inbound transfer -> 409 lockout + Busy projection + Diagnostics + DRAINING background continuation!
 	payload := []byte("{\"hybrid\":true,\"soc\":74.5}\n")
@@ -2151,6 +2167,67 @@ func TestDiscoveryLeaseRenewalCannotBeDeletedByStaleExpiry(t *testing.T) {
 	d.mu.Unlock()
 	if !stillPresent || cur.gen <= oldGen {
 		t.Fatalf("stale expiry deleted renewed lease: stillPresent=%v cur=%+v oldGen=%d", stillPresent, cur, oldGen)
+	}
+}
+
+func TestRespondIncomingValidationAndAcceptOnceTrust(t *testing.T) {
+	mn := newMemNet()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	dA, cleanA := startTestDaemon(t, dirA, &spyFirewall{}, mn, 54631, 0, nil)
+	defer cleanA()
+	dB, cleanB := startTestDaemon(t, dirB, &spyFirewall{}, mn, 54632, 0, nil)
+	defer cleanB()
+
+	if status, err := dB.proto.RespondIncoming("", "x", true, nil); status != 403 || err == nil {
+		t.Fatalf("expected 403 for empty callerClientID on RespondIncoming, got status=%d err=%v", status, err)
+	}
+	if status, err := dB.proto.CancelTransferForClient(""); status != 403 || err == nil {
+		t.Fatalf("expected 403 for empty callerClientID on CancelTransferForClient, got status=%d err=%v", status, err)
+	}
+
+	evsB := make(chan IPCResponse, 32)
+	connA := newTestRPCClientAs(t, dA, PeerIdentity{UID: 12301, GID: 12301, AppID: "sender_app"})
+	defer connA.Close()
+	connB := newTestRPCClientWithEvents(t, dB, PeerIdentity{UID: 12305, GID: 12305, AppID: "localsend"}, evsB)
+	defer connB.Close()
+
+	sample := filepath.Join(dirA, "oap", "oap_12301", "data", "once.txt")
+	_ = os.WriteFile(sample, []byte("once-payload"), 0o640)
+
+	_ = connA.call(t, IPCRequest{Op: "start_discovery", DurationSec: 60})
+	_ = connB.call(t, IPCRequest{Op: "start_receive", DurationSec: 60, DestSubdir: "received"})
+	if err := dA.discovery.ProbePeer("https", "127.0.0.1", 54632); err != nil {
+		t.Fatalf("ProbePeer: %v", err)
+	}
+	peerID := dA.discovery.Peers()[0].ID
+
+	// Send #1: B accepts with trust=false (Accept Once) -> file delivered, sender NOT trusted!
+	if r := connA.call(t, IPCRequest{Op: "send_file", PeerID: peerID, Path: sample}); !r.OK {
+		t.Fatalf("send_file #1: %+v", r)
+	}
+	pend1 := waitPendingTransferID(t, connB)
+	trustFalse := false
+	if r := connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pend1, Accept: true, Trust: &trustFalse}); !r.OK {
+		t.Fatalf("Accept Once failed: %+v", r)
+	}
+	waitTransferDoneEvent(t, evsB)
+	if dB.settings.IsTrustedForApp("localsend", dA.identity.Fingerprint) {
+		t.Fatalf("Accept Once (trust=false) must NOT add sender to trusted list")
+	}
+
+	// Send #2: B accepts with trust=true (Accept & Trust) -> sender IS added to trusted list!
+	if r := connA.call(t, IPCRequest{Op: "send_file", PeerID: peerID, Path: sample}); !r.OK {
+		t.Fatalf("send_file #2: %+v", r)
+	}
+	pend2 := waitPendingTransferID(t, connB)
+	trustTrue := true
+	if r := connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pend2, Accept: true, Trust: &trustTrue}); !r.OK {
+		t.Fatalf("Accept & Trust failed: %+v", r)
+	}
+	waitTransferDoneEvent(t, evsB)
+	if !dB.settings.IsTrustedForApp("localsend", dA.identity.Fingerprint) {
+		t.Fatalf("Accept & Trust (trust=true) must add sender to trusted list")
 	}
 }
 

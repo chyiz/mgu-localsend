@@ -221,6 +221,7 @@ type IPCRequest struct {
 	AllowAutoAccept  *bool         `json:"allowAutoAccept,omitempty"`
 	TransferID       string        `json:"transferId,omitempty"`
 	Accept           bool          `json:"accept,omitempty"`
+	Trust            *bool         `json:"trust,omitempty"`
 	PeerID           string        `json:"peerId,omitempty"`
 	Path             string        `json:"path,omitempty"`
 	Title            string        `json:"title,omitempty"`
@@ -814,8 +815,14 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		return d.handleStopReceive(c, req.IfIdle)
 
 	case "respond_incoming":
-		if status, err := d.proto.RespondIncoming(c.id, req.TransferID, req.Accept); err != nil {
-			return IPCResponse{OK: false, Status: status, Error: err.Error()}
+		if status, err := d.proto.RespondIncoming(c.id, req.TransferID, req.Accept, req.Trust); err != nil {
+			code := "invalid_request"
+			if status == 403 {
+				code = "forbidden"
+			} else if status == 409 {
+				code = "busy"
+			}
+			return IPCResponse{OK: false, Status: status, Code: code, Error: err.Error()}
 		}
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, State: &st}
@@ -1020,10 +1027,10 @@ func (d *Daemon) applyUpdatedAlias(alias string) {
 }
 
 func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
-	// Block preemption while another client has an active transmission in progress (409).
-	_, activeTr := d.proto.SnapshotStatus()
-	if activeTr != nil && activeTr.ownerClientID != c.id {
-		return IPCResponse{OK: false, Status: 409, Error: "Another transfer is currently in progress"}
+	// Block preemption while another client has an active transfer or an unanswered incoming prompt (409).
+	pend, activeTr := d.proto.SnapshotStatus()
+	if (activeTr != nil && activeTr.ownerClientID != c.id) || (pend != nil && pend.ownerClientID != c.id) {
+		return IPCResponse{OK: false, Status: 409, Code: "busy", Error: "Another transfer is currently in progress"}
 	}
 
 	appDataDir, cleanSub, err := d.resolver.ValidateReceiveDir(c.peer, req.DestSubdir)
@@ -1052,11 +1059,11 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 		d.maybeStopNetwork()
 		return IPCResponse{OK: false, Error: "daemon is shutting down"}
 	}
-	if d.transferActive && d.transferOwnerID != c.id {
+	if (d.transferActive && d.transferOwnerID != c.id) || d.proto.HasPendingForOther(c.id) {
 		d.netPinCount--
 		d.mu.Unlock()
 		d.maybeStopNetwork()
-		return IPCResponse{OK: false, Status: 409, Error: "Another transfer is currently in progress"}
+		return IPCResponse{OK: false, Status: 409, Code: "busy", Error: "Another transfer is currently in progress"}
 	}
 
 	revokedClientID := ""

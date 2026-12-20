@@ -517,9 +517,25 @@ func (p *ProtocolEngine) AbortClientTransfers(clientID string) {
 	}
 }
 
+// HasPendingForOther reports whether an unanswered incoming prompt is currently held by
+// a client other than callerClientID.
+func (p *ProtocolEngine) HasPendingForOther(callerClientID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pending != nil && p.pending.ownerClientID != callerClientID
+}
+
 // RespondIncoming accepts or declines a waiting incoming transfer prompt.
+// trust controls whether the verified client certificate fingerprint is added to the owning
+// app's trusted device list on accept (defaults to true when nil for backward compatibility).
 // Returns (statusCode, error); statusCode is 403 if the caller does not own the active receive session.
-func (p *ProtocolEngine) RespondIncoming(callerClientID, transferID string, accept bool) (int, error) {
+func (p *ProtocolEngine) RespondIncoming(callerClientID, transferID string, accept bool, trust *bool) (int, error) {
+	if strings.TrimSpace(callerClientID) == "" {
+		return 403, fmt.Errorf("not owner of active receive session")
+	}
+	if strings.TrimSpace(transferID) == "" {
+		return 400, fmt.Errorf("missing transferId")
+	}
 	p.mu.Lock()
 	srv := p.server
 	pend := p.pending
@@ -528,11 +544,11 @@ func (p *ProtocolEngine) RespondIncoming(callerClientID, transferID string, acce
 		p.mu.Unlock()
 		return 400, fmt.Errorf("no pending transfer")
 	}
-	if pend.ownerClientID != "" && pend.ownerClientID != callerClientID {
+	if pend.ownerClientID == "" || pend.ownerClientID != callerClientID {
 		p.mu.Unlock()
 		return 403, fmt.Errorf("not owner of active receive session")
 	}
-	if transferID != "" && transferID != pend.TransferID {
+	if transferID != pend.TransferID {
 		p.mu.Unlock()
 		return 400, fmt.Errorf("transfer prompt expired")
 	}
@@ -574,10 +590,6 @@ func (p *ProtocolEngine) RespondIncoming(callerClientID, transferID string, acce
 	p.pendingVerFP = ""
 	p.mu.Unlock()
 
-	if accept && verFP != "" && ownerPeer.AppID != "" {
-		// Record verified TLS client certificate fingerprint strictly for this receiving app!
-		_ = p.settings.TrustDeviceForApp(ownerPeer.AppID, verFP, pend.SenderAlias, pend.SenderModel)
-	}
 	if accept {
 		p.notifyTransferActive(true, ownerClientID, "in")
 	}
@@ -587,6 +599,15 @@ func (p *ProtocolEngine) RespondIncoming(callerClientID, transferID string, acce
 			return 400, fmt.Errorf("transfer prompt expired")
 		}
 	}
+	shouldTrust := true
+	if trust != nil {
+		shouldTrust = *trust
+	}
+	if accept && shouldTrust && verFP != "" && ownerPeer.AppID != "" {
+		// Record verified TLS client certificate fingerprint strictly for this receiving app,
+		// and only after reg.Decide confirmed the pending transfer was actually accepted.
+		_ = p.settings.TrustDeviceForApp(ownerPeer.AppID, verFP, pend.SenderAlias, pend.SenderModel)
+	}
 	p.notifyState()
 	return 0, nil
 }
@@ -594,10 +615,13 @@ func (p *ProtocolEngine) RespondIncoming(callerClientID, transferID string, acce
 // CancelTransferForClient aborts the caller's active transfer or declines the caller's pending prompt.
 // Returns (403, err) if another app owns the active transfer/prompt.
 func (p *ProtocolEngine) CancelTransferForClient(callerClientID string) (int, error) {
+	if strings.TrimSpace(callerClientID) == "" {
+		return 403, fmt.Errorf("cannot cancel another app's transfer")
+	}
 	p.mu.Lock()
 	srv := p.server
 	if p.activeTr != nil {
-		if p.activeTr.ownerClientID != "" && p.activeTr.ownerClientID != callerClientID {
+		if p.activeTr.ownerClientID == "" || p.activeTr.ownerClientID != callerClientID {
 			p.mu.Unlock()
 			return 403, fmt.Errorf("cannot cancel another app's transfer")
 		}
@@ -631,7 +655,7 @@ func (p *ProtocolEngine) CancelTransferForClient(callerClientID string) (int, er
 	}
 
 	if p.pending != nil {
-		if p.pending.ownerClientID != "" && p.pending.ownerClientID != callerClientID {
+		if p.pending.ownerClientID == "" || p.pending.ownerClientID != callerClientID {
 			p.mu.Unlock()
 			return 403, fmt.Errorf("cannot cancel another app's transfer")
 		}
