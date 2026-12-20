@@ -2051,6 +2051,67 @@ func TestStalledIPCClientDoesNotBlockDaemon(t *testing.T) {
 	}
 }
 
+func TestDrainingLeaseAtomicAndFallbackSelfHeal(t *testing.T) {
+	d, cleanup := startTestDaemon(t, t.TempDir(), &spyFirewall{}, newMemNet(), 54623, 0, nil)
+	defer cleanup()
+	d.proto.SetInboundStallTimeout(40 * time.Millisecond)
+	d.drainFallbackGrace = 40 * time.Millisecond
+
+	c := newTestRPCClientAs(t, d, PeerIdentity{UID: 12327, GID: 12327, AppID: "localsend"})
+	defer c.Close()
+
+	rStart := c.call(t, IPCRequest{Op: "start_receive", DurationSec: 60})
+	if !rStart.OK || !rStart.State.Receiving {
+		t.Fatalf("start_receive failed: %+v", rStart)
+	}
+
+	// Simulate an active inbound transfer owned by c, then request stop_receive(ifIdle=true).
+	d.mu.Lock()
+	ownerID := d.receiveLease.OwnerClientID
+	d.transferActive = true
+	d.transferOwnerID = ownerID
+	d.transferDir = "in"
+	d.mu.Unlock()
+
+	rDrain := c.call(t, IPCRequest{Op: "stop_receive", IfIdle: true})
+	if !rDrain.OK || !rDrain.State.Draining {
+		t.Fatalf("expected draining state while inbound active, got %+v", rDrain)
+	}
+
+	// Without OnTransferDone ever firing, the fallback drain timer must release the lease cleanly.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		rl := d.receiveLease
+		d.mu.Unlock()
+		if rl == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	d.mu.Lock()
+	stillLeased := d.receiveLease != nil
+	d.mu.Unlock()
+	if stillLeased {
+		t.Fatalf("expected draining fallback timer to release lease")
+	}
+
+	// When transferActive is already false under d.mu, stop_receive(ifIdle=true) must clear immediately.
+	rStart2 := c.call(t, IPCRequest{Op: "start_receive", DurationSec: 60})
+	if !rStart2.OK {
+		t.Fatalf("second start_receive failed: %+v", rStart2)
+	}
+	d.mu.Lock()
+	d.transferActive = false
+	d.transferOwnerID = ""
+	d.transferDir = ""
+	d.mu.Unlock()
+	rStop := c.call(t, IPCRequest{Op: "stop_receive", IfIdle: true})
+	if !rStop.OK || rStop.State.Draining || rStop.State.Receiving {
+		t.Fatalf("expected immediate release when no inbound active, got %+v", rStop)
+	}
+}
+
 func (c *testRPCClient) Close() { _ = c.conn.Close() }
 
 func (c *testRPCClient) call(t *testing.T, req IPCRequest) IPCResponse {

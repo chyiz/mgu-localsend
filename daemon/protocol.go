@@ -104,7 +104,7 @@ type ReceivePolicy struct {
 type ProtocolHooks struct {
 	ResolveReceivePolicy func() *ReceivePolicy
 	OnStateChange        func()
-	OnTransferActive     func(active bool)
+	OnTransferActive     func(active bool, ownerClientID, direction string)
 	OnTransferDone       func(tr ActiveTransfer, delivered []DeliveredFile)
 }
 
@@ -174,6 +174,17 @@ func (p *ProtocolEngine) SetInboundStallTimeout(d time.Duration) {
 	p.mu.Unlock()
 }
 
+// InboundStallTimeout returns the configured inbound inactivity timeout.
+func (p *ProtocolEngine) InboundStallTimeout() time.Duration {
+	p.mu.Lock()
+	d := p.inboundStallTimeout
+	p.mu.Unlock()
+	if d <= 0 {
+		return defaultInboundStallTimeout
+	}
+	return d
+}
+
 func (p *ProtocolEngine) stopInboundStallTimerLocked() {
 	if p.inbound != nil && p.inbound.stallTimer != nil {
 		p.inbound.stallTimer.Stop()
@@ -228,7 +239,7 @@ func (p *ProtocolEngine) onInboundStalled(transferID string) {
 
 	dlog.Warnf("inbound transfer stalled id=%s app=%s peer=%q files=%d/%d", transferID, stalledTr.ownerApp, stalledTr.PeerAlias, stalledTr.FilesDone, stalledTr.FilesTotal)
 	p.storage.CleanIncomingTmp()
-	p.notifyTransferActive(false)
+	p.notifyTransferActive(false, "", "")
 	if p.hooks.OnTransferDone != nil {
 		p.hooks.OnTransferDone(stalledTr, nil)
 	} else {
@@ -502,7 +513,7 @@ func (p *ProtocolEngine) AbortClientTransfers(clientID string) {
 	}
 	if clearedInbound {
 		p.storage.CleanIncomingTmp()
-		p.notifyTransferActive(false)
+		p.notifyTransferActive(false, "", "")
 	}
 }
 
@@ -568,7 +579,7 @@ func (p *ProtocolEngine) RespondIncoming(callerClientID, transferID string, acce
 		_ = p.settings.TrustDeviceForApp(ownerPeer.AppID, verFP, pend.SenderAlias, pend.SenderModel)
 	}
 	if accept {
-		p.notifyTransferActive(true)
+		p.notifyTransferActive(true, ownerClientID, "in")
 	}
 	if reg := srv.PendingRegistry(); reg != nil {
 		if !reg.Decide(id, accept) {
@@ -610,7 +621,7 @@ func (p *ProtocolEngine) CancelTransferForClient(callerClientID string) (int, er
 		p.mu.Unlock()
 
 		p.storage.CleanIncomingTmp()
-		p.notifyTransferActive(false)
+		p.notifyTransferActive(false, "", "")
 		if p.hooks.OnTransferDone != nil {
 			p.hooks.OnTransferDone(cancelledTr, nil)
 		} else {
@@ -820,7 +831,7 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 		}
 		p.resetInboundStallTimerLocked(pt.ID)
 		p.mu.Unlock()
-		p.notifyTransferActive(true)
+		p.notifyTransferActive(true, policy.OwnerClientID, "in")
 		dlog.Infof("inbound auto-accepted id=%s app=%s from=%q files=%d bytes=%d", pt.ID, appID, pt.SenderAlias, len(files), totalBytes)
 		reg.Decide(pt.ID, true)
 		p.notifyState()
@@ -983,7 +994,7 @@ func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 
 	if doneTr != nil {
 		dlog.Infof("inbound finished id=%s app=%s state=%s files=%d/%d bytes=%d err=%q", doneTr.TransferID, doneTr.ownerApp, doneTr.State, doneTr.FilesDone, doneTr.FilesTotal, doneTr.BytesDone, doneTr.Error)
-		p.notifyTransferActive(false)
+		p.notifyTransferActive(false, "", "")
 		if p.hooks.OnTransferDone != nil {
 			p.hooks.OnTransferDone(*doneTr, deliveredBatch)
 		}
@@ -1017,7 +1028,7 @@ func (p *ProtocolEngine) clearInboundIfMatching(id string) {
 	}
 	p.mu.Unlock()
 	if cleared {
-		p.notifyTransferActive(false)
+		p.notifyTransferActive(false, "", "")
 	}
 }
 
@@ -1126,7 +1137,7 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 	p.outCancel = cancel
 	p.mu.Unlock()
 
-	p.notifyTransferActive(true)
+	p.notifyTransferActive(true, ownerID, "out")
 	p.notifyState()
 	signalArmed(0, nil)
 	startTime := time.Now()
@@ -1140,7 +1151,7 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 			p.outCancel = nil
 			p.activeTr = nil
 			p.mu.Unlock()
-			p.notifyTransferActive(false)
+			p.notifyTransferActive(false, "", "")
 		})
 	}
 	defer clearActive()
@@ -1269,9 +1280,9 @@ func (p *ProtocolEngine) notifyState() {
 	}
 }
 
-func (p *ProtocolEngine) notifyTransferActive(active bool) {
+func (p *ProtocolEngine) notifyTransferActive(active bool, ownerClientID, direction string) {
 	if p.hooks.OnTransferActive != nil {
-		p.hooks.OnTransferActive(active)
+		p.hooks.OnTransferActive(active, ownerClientID, direction)
 	}
 }
 

@@ -32,6 +32,21 @@ type ReceiveLease struct {
 	ExpiresAt        time.Time
 	Draining         bool // active transfer finishing in background; rejects new incoming uploads
 	timer            *time.Timer
+	drainTimer       *time.Timer
+}
+
+func stopReceiveLeaseTimers(rl *ReceiveLease) {
+	if rl == nil {
+		return
+	}
+	if rl.timer != nil {
+		rl.timer.Stop()
+		rl.timer = nil
+	}
+	if rl.drainTimer != nil {
+		rl.drainTimer.Stop()
+		rl.drainTimer = nil
+	}
 }
 
 // Daemon coordinates on-demand LocalSend sessions, firewall rules, per-app receive leases, and Unix socket IPC.
@@ -52,10 +67,13 @@ type Daemon struct {
 	onIdleExit  func()
 
 	// Session state (strictly on-demand; off by default)
-	sharingActive   bool
-	transferActive  bool
-	receiveLease    *ReceiveLease
-	discoveryLeases map[string]*time.Timer // leaseID -> expiry timer
+	sharingActive      bool
+	transferActive     bool
+	transferOwnerID    string
+	transferDir        string
+	drainFallbackGrace time.Duration
+	receiveLease       *ReceiveLease
+	discoveryLeases    map[string]*time.Timer // leaseID -> expiry timer
 
 	// IPC state
 	clients        map[*ipcClient]struct{}
@@ -251,9 +269,16 @@ func NewDaemon(iface string, port int, idleExitDur time.Duration, identity *Iden
 		OnStateChange: func() {
 			d.BroadcastState()
 		},
-		OnTransferActive: func(active bool) {
+		OnTransferActive: func(active bool, ownerClientID, direction string) {
 			d.mu.Lock()
 			d.transferActive = active
+			if active {
+				d.transferOwnerID = ownerClientID
+				d.transferDir = direction
+			} else {
+				d.transferOwnerID = ""
+				d.transferDir = ""
+			}
 			d.mu.Unlock()
 			d.BroadcastState()
 		},
@@ -995,12 +1020,10 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 	leaseID := "rcv_" + randomID(6)
 
 	d.mu.Lock()
-	// Re-check under lock in case a transfer became active concurrently.
-	if d.transferActive {
-		if _, curTr := d.proto.SnapshotStatus(); curTr != nil && curTr.ownerClientID != c.id {
-			d.mu.Unlock()
-			return IPCResponse{OK: false, Status: 409, Error: "Another transfer is currently in progress"}
-		}
+	// Check atomically under d.mu whether another client currently has an active transfer.
+	if d.transferActive && d.transferOwnerID != c.id {
+		d.mu.Unlock()
+		return IPCResponse{OK: false, Status: 409, Error: "Another transfer is currently in progress"}
 	}
 	if err := d.ensureNetworkUpLocked(); err != nil {
 		d.mu.Unlock()
@@ -1009,9 +1032,7 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 
 	revokedClientID := ""
 	if d.receiveLease != nil {
-		if d.receiveLease.timer != nil {
-			d.receiveLease.timer.Stop()
-		}
+		stopReceiveLeaseTimers(d.receiveLease)
 		if d.receiveLease.OwnerClientID != c.id {
 			revokedClientID = d.receiveLease.OwnerClientID
 		}
@@ -1055,10 +1076,46 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 	return IPCResponse{OK: true, State: &st}
 }
 
-func (d *Daemon) handleStopReceive(c *ipcClient, ifIdle bool) IPCResponse {
-	_, activeTr := d.proto.SnapshotStatus()
-	hasOwnInbound := activeTr != nil && activeTr.Direction == "in" && activeTr.ownerClientID == c.id
+func (d *Daemon) armDrainFallbackLocked(rl *ReceiveLease) {
+	if rl == nil {
+		return
+	}
+	if rl.drainTimer != nil {
+		rl.drainTimer.Stop()
+	}
+	grace := d.drainFallbackGrace
+	if grace <= 0 {
+		grace = 10 * time.Second
+	}
+	wait := d.proto.InboundStallTimeout() + grace
+	leaseID := rl.LeaseID
+	rl.drainTimer = time.AfterFunc(wait, func() {
+		d.onDrainingLeaseFallbackExpired(leaseID)
+	})
+}
 
+func (d *Daemon) onDrainingLeaseFallbackExpired(leaseID string) {
+	d.mu.Lock()
+	rl := d.receiveLease
+	if rl == nil || rl.LeaseID != leaseID || !rl.Draining {
+		d.mu.Unlock()
+		return
+	}
+	ownerID := rl.OwnerClientID
+	stopReceiveLeaseTimers(rl)
+	d.receiveLease = nil
+	deviceModel := d.desiredDeviceModelLocked()
+	d.mu.Unlock()
+
+	dlog.Warnf("draining receive lease %s fallback expired; releasing lease", leaseID)
+	d.proto.AbortClientTransfers(ownerID)
+	d.proto.UpdateDeviceModel(deviceModel)
+	d.discovery.SetDeviceModel(deviceModel)
+	d.maybeStopNetwork()
+	d.BroadcastState()
+}
+
+func (d *Daemon) handleStopReceive(c *ipcClient, ifIdle bool) IPCResponse {
 	d.mu.Lock()
 	if d.receiveLease == nil || d.receiveLease.OwnerClientID != c.id {
 		d.mu.Unlock()
@@ -1069,8 +1126,10 @@ func (d *Daemon) handleStopReceive(c *ipcClient, ifIdle bool) IPCResponse {
 		d.receiveLease.timer.Stop()
 		d.receiveLease.timer = nil
 	}
+	hasOwnInbound := d.transferActive && d.transferDir == "in" && d.transferOwnerID == c.id
 	if ifIdle && hasOwnInbound {
 		d.receiveLease.Draining = true
+		d.armDrainFallbackLocked(d.receiveLease)
 		deviceModel := d.desiredDeviceModelLocked()
 		d.mu.Unlock()
 
@@ -1082,6 +1141,7 @@ func (d *Daemon) handleStopReceive(c *ipcClient, ifIdle bool) IPCResponse {
 		return IPCResponse{OK: true, State: &st}
 	}
 
+	stopReceiveLeaseTimers(d.receiveLease)
 	d.receiveLease = nil
 	deviceModel := d.desiredDeviceModelLocked()
 	d.mu.Unlock()
@@ -1097,8 +1157,6 @@ func (d *Daemon) handleStopReceive(c *ipcClient, ifIdle bool) IPCResponse {
 }
 
 func (d *Daemon) onReceiveLeaseExpired(leaseID string) {
-	_, activeTr := d.proto.SnapshotStatus()
-
 	d.mu.Lock()
 	rl := d.receiveLease
 	if rl == nil || rl.LeaseID != leaseID {
@@ -1106,9 +1164,10 @@ func (d *Daemon) onReceiveLeaseExpired(leaseID string) {
 		return
 	}
 	ownerID := rl.OwnerClientID
-	if activeTr != nil && activeTr.Direction == "in" && activeTr.ownerClientID == ownerID {
-		// Active inbound bytes moving -> drain cleanly until transfer finishes.
+	if d.transferActive && d.transferDir == "in" && d.transferOwnerID == ownerID {
+		// Active inbound bytes moving -> drain cleanly until transfer finishes (with fallback timer).
 		rl.Draining = true
+		d.armDrainFallbackLocked(rl)
 		deviceModel := d.desiredDeviceModelLocked()
 		d.mu.Unlock()
 		d.proto.UpdateDeviceModel(deviceModel)
@@ -1116,6 +1175,7 @@ func (d *Daemon) onReceiveLeaseExpired(leaseID string) {
 		d.BroadcastState()
 		return
 	}
+	stopReceiveLeaseTimers(rl)
 	d.receiveLease = nil
 	deviceModel := d.desiredDeviceModelLocked()
 	d.mu.Unlock()
@@ -1135,9 +1195,7 @@ func (d *Daemon) finalizeDrainingOrExpiredReceive(ownerClientID string) {
 		time.AfterFunc(100*time.Millisecond, d.maybeStopNetwork)
 		return
 	}
-	if rl.timer != nil {
-		rl.timer.Stop()
-	}
+	stopReceiveLeaseTimers(rl)
 	d.receiveLease = nil
 	deviceModel := d.desiredDeviceModelLocked()
 	d.mu.Unlock()
@@ -1273,9 +1331,7 @@ func (d *Daemon) onClientDisconnect(c *ipcClient) {
 
 	ownedReceive := false
 	if d.receiveLease != nil && d.receiveLease.OwnerClientID == c.id {
-		if d.receiveLease.timer != nil {
-			d.receiveLease.timer.Stop()
-		}
+		stopReceiveLeaseTimers(d.receiveLease)
 		d.receiveLease = nil
 		ownedReceive = true
 	}
@@ -1397,9 +1453,7 @@ func (d *Daemon) forceResetAllSessions(callerClientID string) {
 	d.mu.Lock()
 	revokedID := ""
 	if d.receiveLease != nil {
-		if d.receiveLease.timer != nil {
-			d.receiveLease.timer.Stop()
-		}
+		stopReceiveLeaseTimers(d.receiveLease)
 		if d.receiveLease.OwnerClientID != callerClientID {
 			revokedID = d.receiveLease.OwnerClientID
 		}
@@ -1498,6 +1552,8 @@ func (d *Daemon) stopSessionLockedOuter() {
 	wasActive := d.sharingActive
 	d.sharingActive = false
 	d.transferActive = false
+	d.transferOwnerID = ""
+	d.transferDir = ""
 	d.localIP = ""
 	d.mu.Unlock()
 
