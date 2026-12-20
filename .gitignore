@@ -2,7 +2,6 @@
 dist/
 oap-sdk/
 daemon/build/
-apps/*/mgu_localsend_client.js.bak
 *.tgz
 *.mgu
 
