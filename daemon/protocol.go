@@ -46,7 +46,8 @@ type PendingIncoming struct {
 	CreatedAt     int64        `json:"createdAt"`
 	ownerClientID string
 	ownerPeer     PeerIdentity
-	destDir       string
+	appDataDir    string
+	destSubdir    string
 }
 
 // ActiveTransfer tracks live byte progress for either an incoming or outgoing transfer.
@@ -77,7 +78,8 @@ type SendSpec struct {
 type ReceivePolicy struct {
 	OwnerClientID    string
 	OwnerPeer        PeerIdentity
-	DestDir          string
+	AppDataDir       string
+	DestSubdir       string
 	AcceptExtensions []string // lowercase ".ext"
 	MaxFileBytes     int64
 	MaxFiles         int
@@ -96,7 +98,8 @@ type inboundBatch struct {
 	transferID    string
 	ownerClientID string
 	ownerPeer     PeerIdentity
-	destDir       string
+	appDataDir    string
+	destSubdir    string
 	senderAlias   string
 	senderFP      string
 	filesTotal    int
@@ -515,13 +518,15 @@ func (p *ProtocolEngine) RespondIncoming(callerClientID, transferID string, acce
 	id := pend.TransferID
 	ownerClientID := pend.ownerClientID
 	ownerPeer := pend.ownerPeer
-	destDir := pend.destDir
+	appDataDir := pend.appDataDir
+	destSubdir := pend.destSubdir
 	if accept {
 		p.inbound = &inboundBatch{
 			transferID:    id,
 			ownerClientID: ownerClientID,
 			ownerPeer:     ownerPeer,
-			destDir:       destDir,
+			appDataDir:    appDataDir,
+			destSubdir:    destSubdir,
 			senderAlias:   pend.SenderAlias,
 			senderFP:      firstNonEmpty(verFP, pend.SenderFP),
 			filesTotal:    pend.TotalFiles,
@@ -701,7 +706,7 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 	if p.hooks.ResolveReceivePolicy != nil {
 		policy = p.hooks.ResolveReceivePolicy()
 	}
-	if policy == nil || policy.OwnerClientID == "" || policy.DestDir == "" {
+	if policy == nil || policy.OwnerClientID == "" || policy.AppDataDir == "" || policy.DestSubdir == "" {
 		dlog.Warnf("inbound rejected id=%s from=%q: no active receive lease", pt.ID, pt.SenderAlias)
 		reg.Decide(pt.ID, false)
 		return
@@ -740,8 +745,21 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 	}
 
 	// Enforce head-unit disk free-space safety headroom before prompting or auto-accepting.
-	if err := p.storage.CheckSpace(policy.DestDir, totalBytes); err != nil {
+	// Budget 2x totalBytes because staging (ext4) and app delivery (ecryptfs) share the same
+	// underlying partition on BMW MGU and coexist briefly before staging cleanup.
+	neededTotal, dblErr := doubleBytes(totalBytes)
+	if dblErr != nil {
+		dlog.Warnf("inbound rejected id=%s app=%s from=%q: %v (needed=%d)", pt.ID, policy.OwnerPeer.AppID, pt.SenderAlias, dblErr, totalBytes)
+		reg.Decide(pt.ID, false)
+		return
+	}
+	if err := p.storage.CheckSpace(p.storage.IncomingTmpDir(), totalBytes); err != nil {
 		dlog.Warnf("inbound rejected id=%s app=%s from=%q: %v (needed=%d)", pt.ID, policy.OwnerPeer.AppID, pt.SenderAlias, err, totalBytes)
+		reg.Decide(pt.ID, false)
+		return
+	}
+	if err := p.storage.CheckSpace(policy.AppDataDir, neededTotal); err != nil {
+		dlog.Warnf("inbound rejected id=%s app=%s from=%q: %v (needed=%d)", pt.ID, policy.OwnerPeer.AppID, pt.SenderAlias, err, neededTotal)
 		reg.Decide(pt.ID, false)
 		return
 	}
@@ -768,7 +786,8 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 			transferID:    pt.ID,
 			ownerClientID: policy.OwnerClientID,
 			ownerPeer:     policy.OwnerPeer,
-			destDir:       policy.DestDir,
+			appDataDir:    policy.AppDataDir,
+			destSubdir:    policy.DestSubdir,
 			senderAlias:   pt.SenderAlias,
 			senderFP:      verifiedFP,
 			filesTotal:    len(files),
@@ -807,7 +826,8 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 		CreatedAt:     pt.CreatedAt,
 		ownerClientID: policy.OwnerClientID,
 		ownerPeer:     policy.OwnerPeer,
-		destDir:       policy.DestDir,
+		appDataDir:    policy.AppDataDir,
+		destSubdir:    policy.DestSubdir,
 	}
 
 	p.mu.Lock()
@@ -883,7 +903,8 @@ func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 	if senderAlias == "" {
 		senderAlias = p.inbound.senderAlias
 	}
-	destDir := p.inbound.destDir
+	appDataDir := p.inbound.appDataDir
+	destSubdir := p.inbound.destSubdir
 	ownerPeer := p.inbound.ownerPeer
 	ownerClientID := p.inbound.ownerClientID
 	transferID := p.inbound.transferID
@@ -892,7 +913,7 @@ func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 	var delivered DeliveredFile
 	var deliverErr error
 	if savedPath != "" && savedPath != "<clipboard>" {
-		delivered, deliverErr = p.storage.DeliverIncomingFile(savedPath, destDir, fileName, fileType, senderAlias, senderFP, ownerPeer)
+		delivered, deliverErr = p.storage.DeliverIncomingFile(savedPath, appDataDir, destSubdir, fileName, fileType, senderAlias, senderFP, ownerPeer)
 		if deliverErr != nil {
 			dlog.Errorf("inbound delivery failed id=%s app=%s bytesErr=%v", transferID, ownerPeer.AppID, deliverErr)
 		} else {
@@ -940,9 +961,9 @@ func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 		} else {
 			p.resetInboundStallTimerLocked(transferID)
 		}
-	} else if deliverErr == nil && delivered.Path != "" {
-		// Inbound batch was cancelled while this file was finishing delivery — clean up.
-		_ = os.Remove(delivered.Path)
+	} else if deliverErr == nil && delivered.FileName != "" {
+		// Inbound batch was cancelled while this file was finishing delivery — clean up safely inside os.Root.
+		p.storage.RemoveDeliveredFile(appDataDir, destSubdir, delivered.FileName)
 	}
 	p.mu.Unlock()
 

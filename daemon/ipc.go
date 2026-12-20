@@ -23,7 +23,7 @@ type ReceiveLease struct {
 	OwnerClientID    string
 	OwnerPeer        PeerIdentity
 	AppName          string
-	DestDir          string
+	AppDataDir       string
 	DestSubdir       string
 	AcceptExtensions []string
 	MaxFileBytes     int64
@@ -240,7 +240,8 @@ func NewDaemon(iface string, port int, idleExitDur time.Duration, identity *Iden
 			return &ReceivePolicy{
 				OwnerClientID:    rl.OwnerClientID,
 				OwnerPeer:        rl.OwnerPeer,
-				DestDir:          rl.DestDir,
+				AppDataDir:       rl.AppDataDir,
+				DestSubdir:       rl.DestSubdir,
 				AcceptExtensions: exts,
 				MaxFileBytes:     rl.MaxFileBytes,
 				MaxFiles:         rl.MaxFiles,
@@ -963,7 +964,7 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 		return IPCResponse{OK: false, Status: 409, Error: "Another transfer is currently in progress"}
 	}
 
-	destDir, cleanSub, err := d.resolver.ValidateReceiveDir(c.peer, req.DestSubdir)
+	appDataDir, cleanSub, err := d.resolver.ValidateReceiveDir(c.peer, req.DestSubdir)
 	if err != nil {
 		return IPCResponse{OK: false, Status: 403, Error: err.Error()}
 	}
@@ -1005,7 +1006,7 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 		OwnerClientID:    c.id,
 		OwnerPeer:        c.peer,
 		AppName:          appName,
-		DestDir:          destDir,
+		AppDataDir:       appDataDir,
 		DestSubdir:       cleanSub,
 		AcceptExtensions: exts,
 		MaxFileBytes:     req.MaxFileBytes,

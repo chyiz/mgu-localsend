@@ -429,45 +429,78 @@ func evalPosixACL(entries []posixACLEntry, fileUID, fileGID, peerUID int, groups
 	return false
 }
 
+// validateCleanRelSubdir validates a relative subdirectory path without traversal,
+// backslashes, or NUL bytes, returning its cleaned slash-separated form.
+func validateCleanRelSubdir(destSubdir string, defaultSub string) (string, error) {
+	sub := strings.TrimSpace(destSubdir)
+	if sub == "" {
+		sub = defaultSub
+	}
+	if sub == "" || strings.ContainsAny(sub, "\\\x00") || filepath.IsAbs(sub) || strings.HasPrefix(sub, "/") {
+		return "", fmt.Errorf("invalid destination subdirectory")
+	}
+	cleanSub := filepath.Clean(sub)
+	if cleanSub == "." || cleanSub == "" || cleanSub == ".." || strings.HasPrefix(cleanSub, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("invalid destination subdirectory")
+	}
+	slashSub := filepath.ToSlash(cleanSub)
+	for _, seg := range strings.Split(slashSub, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid destination subdirectory")
+		}
+	}
+	return slashSub, nil
+}
+
 // ValidateReceiveDir validates a relative destination subdirectory inside the caller's own OAP data dir.
 // Defaults destSubdir to "received" when empty. Rejects traversal or symlink escapes out of appData.
+// Returns (appDataDir, cleanSubdir, nil) so callers can confine all filesystem I/O inside os.OpenRoot(appDataDir).
 func (r *PeerResolver) ValidateReceiveDir(peer PeerIdentity, destSubdir string) (string, string, error) {
 	if peer.UID < 0 {
 		return "", "", fmt.Errorf("unknown peer uid")
 	}
-	sub := strings.TrimSpace(destSubdir)
-	if sub == "" {
-		sub = "received"
-	}
-	if filepath.IsAbs(sub) {
-		return "", "", fmt.Errorf("invalid destination subdirectory")
-	}
-	cleanSub := filepath.Clean(sub)
-	if cleanSub == "." || cleanSub == "" || cleanSub == ".." || strings.HasPrefix(cleanSub, ".."+string(os.PathSeparator)) {
-		return "", "", fmt.Errorf("invalid destination subdirectory")
+	cleanSub, err := validateCleanRelSubdir(destSubdir, "received")
+	if err != nil {
+		return "", "", err
 	}
 	appData := r.AppDataDir(peer.UID)
-	if realAppData, err := filepath.EvalSymlinks(appData); err == nil {
-		appData = realAppData
+	st, err := os.Lstat(appData)
+	if err != nil {
+		return "", "", fmt.Errorf("app data directory unavailable: %w", err)
 	}
-	target := filepath.Join(appData, cleanSub)
-	if !pathWithinDir(target, appData) {
-		return "", "", fmt.Errorf("destination escapes app data directory")
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return "", "", fmt.Errorf("app data directory is not a real directory")
 	}
-	// Walk existing path prefixes to ensure no symlink inside appData points outside appData.
-	cur := target
-	for cur != appData && len(cur) > len(appData) {
-		if info, err := os.Lstat(cur); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return "", "", fmt.Errorf("destination must not traverse symlinks")
-			}
-			if realCur, rerr := filepath.EvalSymlinks(cur); rerr == nil && !pathWithinDir(realCur, appData) {
-				return "", "", fmt.Errorf("destination escapes app data directory")
-			}
+	root, err := os.OpenRoot(appData)
+	if err != nil {
+		return "", "", fmt.Errorf("open app data root: %w", err)
+	}
+	defer root.Close()
+
+	// Walk existing path prefixes inside os.Root to reject symlinks or non-directories upfront.
+	segs := strings.Split(cleanSub, "/")
+	cur := ""
+	for _, seg := range segs {
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
 		}
-		cur = filepath.Dir(cur)
+		info, lerr := root.Lstat(cur)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				break
+			}
+			return "", "", fmt.Errorf("destination escapes app data directory")
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", "", fmt.Errorf("destination must not traverse symlinks")
+		}
+		if !info.IsDir() {
+			return "", "", fmt.Errorf("destination path is not a directory")
+		}
 	}
-	return target, filepath.ToSlash(cleanSub), nil
+	return appData, cleanSub, nil
 }
 
 func pathWithinDir(candidate, dir string) bool {

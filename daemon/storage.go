@@ -4,9 +4,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -78,38 +81,74 @@ func (s *Storage) CheckSpace(targetDir string, neededBytes int64) error {
 		probeDir = s.dataDir
 	}
 	freeB := freeSpaceBytes(probeDir)
-	if freeB > 0 && freeB-neededBytes < minFree {
+	if freeB > 0 && (neededBytes > freeB || freeB-neededBytes < minFree) {
 		return fmt.Errorf("not enough free disk space on head unit")
 	}
 	return nil
 }
 
-// DeliverIncomingFile verifies a staged file from incoming_tmp, atomically writes it into
-// the receiving app's validated destDir (deduplicating collisions), chowns created folders
-// and the file to owner.UID:owner.GID when running as root, and deletes the staging file.
-func (s *Storage) DeliverIncomingFile(tmpSrcPath, destDir, originalName, mimeType, senderAlias, senderFP string, owner PeerIdentity) (DeliveredFile, error) {
+// doubleBytes returns 2*n or an error on int64 overflow. Used to budget disk space
+// when staging (ext4) and app delivery (ecryptfs) share the same underlying partition.
+func doubleBytes(n int64) (int64, error) {
+	if n < 0 {
+		return 0, fmt.Errorf("invalid file size")
+	}
+	if n > math.MaxInt64/2 {
+		return 0, fmt.Errorf("not enough free disk space on head unit")
+	}
+	return n * 2, nil
+}
+
+// DeliverIncomingFile verifies a staged file from incoming_tmp, writes it strictly inside
+// os.OpenRoot(appDataDir)/destSubdir (never following symlinks outside appDataDir and never
+// overwriting an existing file), chowns newly created subdirectories and the open file fd
+// when running as root, fsyncs both file and directory, and deletes the staging file.
+func (s *Storage) DeliverIncomingFile(tmpSrcPath, appDataDir, destSubdir, originalName, mimeType, senderAlias, senderFP string, owner PeerIdentity) (DeliveredFile, error) {
 	defer func() {
 		_ = os.Remove(tmpSrcPath)
 	}()
+
+	cleanSub, err := validateCleanRelSubdir(destSubdir, "")
+	if err != nil {
+		return DeliveredFile{}, err
+	}
 
 	info, err := os.Stat(tmpSrcPath)
 	if err != nil {
 		return DeliveredFile{}, err
 	}
-	if err := s.CheckSpace(destDir, info.Size()); err != nil {
+	if err := s.CheckSpace(appDataDir, info.Size()); err != nil {
 		return DeliveredFile{}, err
 	}
 
-	if err := mkdirAllOwned(destDir, owner); err != nil {
+	st, err := os.Lstat(appDataDir)
+	if err != nil {
+		return DeliveredFile{}, fmt.Errorf("open app data dir: %w", err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return DeliveredFile{}, fmt.Errorf("app data directory is not a real directory")
+	}
+
+	root, err := os.OpenRoot(appDataDir)
+	if err != nil {
+		return DeliveredFile{}, fmt.Errorf("open app data root: %w", err)
+	}
+	defer root.Close()
+
+	if err := mkdirAllRootOwned(root, cleanSub, owner); err != nil {
 		return DeliveredFile{}, fmt.Errorf("prepare app destination dir: %w", err)
 	}
+
+	destRoot, err := root.OpenRoot(cleanSub)
+	if err != nil {
+		return DeliveredFile{}, fmt.Errorf("open app destination root: %w", err)
+	}
+	defer destRoot.Close()
 
 	safeName := sanitizeFileName(originalName)
 	if strings.TrimSpace(mimeType) == "" {
 		mimeType = guessMimeType(safeName)
 	}
-	finalPath := uniqueFilePath(destDir, safeName)
-	partPath := finalPath + ".part." + randomID(4)
 
 	srcFile, err := os.Open(tmpSrcPath)
 	if err != nil {
@@ -117,21 +156,23 @@ func (s *Storage) DeliverIncomingFile(tmpSrcPath, destDir, originalName, mimeTyp
 	}
 	defer srcFile.Close()
 
-	dstFile, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	partName := "." + safeName + ".part." + randomID(6)
+	dstFile, err := destRoot.OpenFile(partName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
 	if err != nil {
 		return DeliveredFile{}, err
 	}
+	published := false
+	defer func() {
+		if !published {
+			_ = destRoot.Remove(partName)
+		}
+	}()
 
 	hasher := sha256.New()
 	written, copyErr := io.Copy(io.MultiWriter(dstFile, hasher), srcFile)
-	closeErr := dstFile.Close()
 	if copyErr != nil {
-		_ = os.Remove(partPath)
+		_ = dstFile.Close()
 		return DeliveredFile{}, copyErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(partPath)
-		return DeliveredFile{}, closeErr
 	}
 
 	if os.Geteuid() == 0 && owner.UID > 0 {
@@ -140,19 +181,40 @@ func (s *Storage) DeliverIncomingFile(tmpSrcPath, destDir, originalName, mimeTyp
 		// each OAP app; keeping file block ownership on root avoids blowing the app's own
 		// quota (which would break its settings/logs with EDQUOT) while still letting the
 		// app read, copy, rename, and delete (unlink) the file and blocking all other apps.
+		// Using fchown on the open fd avoids any path-based race.
 		gid := owner.GID
 		if gid <= 0 {
 			gid = owner.UID
 		}
-		_ = os.Chown(partPath, 0, gid)
-	}
-	if err := os.Rename(partPath, finalPath); err != nil {
-		_ = os.Remove(partPath)
-		return DeliveredFile{}, err
+		if cerr := dstFile.Chown(0, gid); cerr != nil {
+			_ = dstFile.Close()
+			return DeliveredFile{}, fmt.Errorf("chown delivered file: %w", cerr)
+		}
 	}
 
+	if syncErr := dstFile.Sync(); syncErr != nil {
+		_ = dstFile.Close()
+		return DeliveredFile{}, fmt.Errorf("sync delivered file: %w", syncErr)
+	}
+	if closeErr := dstFile.Close(); closeErr != nil {
+		return DeliveredFile{}, closeErr
+	}
+
+	finalName, err := publishUniqueInRoot(destRoot, partName, safeName)
+	if err != nil {
+		return DeliveredFile{}, err
+	}
+	published = true
+
+	// Fsync destination directory entry so power loss cannot drop the newly linked filename.
+	if dirF, derr := destRoot.Open("."); derr == nil {
+		_ = dirF.Sync()
+		_ = dirF.Close()
+	}
+
+	finalPath := filepath.Join(appDataDir, filepath.FromSlash(cleanSub), finalName)
 	return DeliveredFile{
-		FileName:          filepath.Base(finalPath),
+		FileName:          finalName,
 		Path:              finalPath,
 		Size:              written,
 		MimeType:          mimeType,
@@ -163,34 +225,135 @@ func (s *Storage) DeliverIncomingFile(tmpSrcPath, destDir, originalName, mimeTyp
 	}, nil
 }
 
-// mkdirAllOwned creates dir (and missing parent segments) with mode 0o750 and chowns any
-// newly created directories to owner.UID:owner.GID when running as root so the unprivileged
-// OAP app can manage/delete its own received files freely.
-func mkdirAllOwned(dir string, owner PeerIdentity) error {
-	clean := filepath.Clean(dir)
-	var missing []string
-	cur := clean
-	for {
-		if _, err := os.Stat(cur); err == nil {
-			break
-		}
-		missing = append(missing, cur)
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
+// RemoveDeliveredFile safely unlinks a delivered file inside appDataDir/destSubdir via os.Root.
+func (s *Storage) RemoveDeliveredFile(appDataDir, destSubdir, fileName string) {
+	cleanSub, err := validateCleanRelSubdir(destSubdir, "")
+	if err != nil || fileName == "" || strings.ContainsAny(fileName, "/\\\x00") || fileName == "." || fileName == ".." {
+		return
 	}
-	for i := len(missing) - 1; i >= 0; i-- {
-		d := missing[i]
-		if err := os.Mkdir(d, 0o750); err != nil && !os.IsExist(err) {
+	root, err := os.OpenRoot(appDataDir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	_ = root.Remove(path.Join(cleanSub, fileName))
+}
+
+// mkdirAllRootOwned creates cleanSub (and missing parent segments) inside root with mode 0o750
+// and chowns newly created directories via their open directory fd to owner.UID:owner.GID when
+// running as root so the unprivileged OAP app can manage/delete its own received files freely.
+func mkdirAllRootOwned(root *os.Root, cleanSub string, owner PeerIdentity) error {
+	segs := strings.Split(cleanSub, "/")
+	cur := ""
+	for _, seg := range segs {
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
+		}
+		if info, err := root.Lstat(cur); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("destination segment %q is a symlink", seg)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("destination segment %q is not a directory", seg)
+			}
+			continue
+		} else if !os.IsNotExist(err) {
 			return err
 		}
-		if os.Geteuid() == 0 && owner.UID > 0 {
-			_ = os.Chown(d, owner.UID, owner.GID)
+
+		created := false
+		if err := root.Mkdir(cur, 0o750); err != nil {
+			if !os.IsExist(err) {
+				return err
+			}
+			info, lerr := root.Lstat(cur)
+			if lerr != nil {
+				return lerr
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return fmt.Errorf("destination segment %q is not a directory", seg)
+			}
+		} else {
+			created = true
+		}
+
+		if created && os.Geteuid() == 0 && owner.UID > 0 {
+			gid := owner.GID
+			if gid <= 0 {
+				gid = owner.UID
+			}
+			df, oerr := root.Open(cur)
+			if oerr != nil {
+				return oerr
+			}
+			st, serr := df.Stat()
+			if serr != nil || !st.IsDir() {
+				_ = df.Close()
+				return fmt.Errorf("destination segment %q is not a directory", seg)
+			}
+			cerr := df.Chown(owner.UID, gid)
+			_ = df.Close()
+			if cerr != nil {
+				return fmt.Errorf("chown destination dir: %w", cerr)
+			}
 		}
 	}
 	return nil
+}
+
+// publishUniqueInRoot atomically publishes partName under a non-colliding filename inside destRoot
+// without ever overwriting an existing file or symlink (using Link + Remove).
+func publishUniqueInRoot(destRoot *os.Root, partName, safeName string) (string, error) {
+	ext := filepath.Ext(safeName)
+	base := strings.TrimSuffix(safeName, ext)
+
+	tryPublish := func(cand string) (bool, error) {
+		err := destRoot.Link(partName, cand)
+		if err == nil {
+			_ = destRoot.Remove(partName)
+			return true, nil
+		}
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		if errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EXDEV) {
+			if _, serr := destRoot.Lstat(cand); serr == nil {
+				return false, nil
+			} else if !os.IsNotExist(serr) {
+				return false, serr
+			}
+			if rerr := destRoot.Rename(partName, cand); rerr != nil {
+				return false, rerr
+			}
+			return true, nil
+		}
+		return false, err
+	}
+
+	if ok, err := tryPublish(safeName); err != nil {
+		return "", err
+	} else if ok {
+		return safeName, nil
+	}
+	for i := 1; i < 1000; i++ {
+		cand := fmt.Sprintf("%s (%d)%s", base, i, ext)
+		if ok, err := tryPublish(cand); err != nil {
+			return "", err
+		} else if ok {
+			return cand, nil
+		}
+	}
+	for i := 0; i < 8; i++ {
+		cand := fmt.Sprintf("%s_%s%s", base, randomID(4), ext)
+		if ok, err := tryPublish(cand); err != nil {
+			return "", err
+		} else if ok {
+			return cand, nil
+		}
+	}
+	return "", fmt.Errorf("could not allocate unique filename")
 }
 
 func existingAncestor(p string) string {
@@ -205,22 +368,6 @@ func existingAncestor(p string) string {
 		}
 		cur = parent
 	}
-}
-
-func uniqueFilePath(dir, name string) string {
-	candidate := filepath.Join(dir, name)
-	if _, err := os.Stat(candidate); os.IsNotExist(err) {
-		return candidate
-	}
-	ext := filepath.Ext(name)
-	base := strings.TrimSuffix(name, ext)
-	for i := 1; i < 1000; i++ {
-		c := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", base, i, ext))
-		if _, err := os.Stat(c); os.IsNotExist(err) {
-			return c
-		}
-	}
-	return filepath.Join(dir, fmt.Sprintf("%s_%s%s", base, randomID(4), ext))
 }
 
 func sanitizeFileName(name string) string {

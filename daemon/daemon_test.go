@@ -241,15 +241,15 @@ func TestPeerSandboxValidation(t *testing.T) {
 	}
 
 	// ValidateReceiveDir tests
-	defDir, defSub, err := resolver.ValidateReceiveDir(peerA, "")
-	if err != nil || defSub != "received" || !strings.HasSuffix(defDir, filepath.Join("oap_12301", "data", "received")) {
-		t.Fatalf("expected default received subdir, got dir=%q sub=%q err=%v", defDir, defSub, err)
+	defRoot, defSub, err := resolver.ValidateReceiveDir(peerA, "")
+	if err != nil || defSub != "received" || !strings.HasSuffix(defRoot, filepath.Join("oap_12301", "data")) {
+		t.Fatalf("expected default received subdir, got root=%q sub=%q err=%v", defRoot, defSub, err)
 	}
-	nestedDir, nestedSub, err := resolver.ValidateReceiveDir(peerA, "imports/layouts")
-	if err != nil || nestedSub != "imports/layouts" || !strings.HasSuffix(nestedDir, filepath.Join("oap_12301", "data", "imports", "layouts")) {
-		t.Fatalf("expected valid nested receive dir, got dir=%q sub=%q err=%v", nestedDir, nestedSub, err)
+	nestedRoot, nestedSub, err := resolver.ValidateReceiveDir(peerA, "imports/layouts")
+	if err != nil || nestedSub != "imports/layouts" || !strings.HasSuffix(nestedRoot, filepath.Join("oap_12301", "data")) {
+		t.Fatalf("expected valid nested receive dir, got root=%q sub=%q err=%v", nestedRoot, nestedSub, err)
 	}
-	for _, bad := range []string{"..", "../../etc", "/tmp/evil", "linked_dir", "linked_dir/sub"} {
+	for _, bad := range []string{"..", "../../etc", "/tmp/evil", "linked_dir", "linked_dir/sub", `foo\bar`} {
 		if _, _, err := resolver.ValidateReceiveDir(peerA, bad); err == nil {
 			t.Fatalf("expected ValidateReceiveDir to reject %q", bad)
 		}
@@ -258,7 +258,10 @@ func TestPeerSandboxValidation(t *testing.T) {
 
 func TestDirectDeliveryDeduplicationAndDiskHeadroom(t *testing.T) {
 	dataDir := t.TempDir()
-	appDest := filepath.Join(t.TempDir(), "oap_12305", "data", "received")
+	appDataDir := filepath.Join(t.TempDir(), "oap_12305", "data")
+	if err := os.MkdirAll(appDataDir, 0o750); err != nil {
+		t.Fatalf("mkdir appDataDir: %v", err)
+	}
 
 	settings, err := LoadSettingsStore(dataDir)
 	if err != nil {
@@ -277,7 +280,7 @@ func TestDirectDeliveryDeduplicationAndDiskHeadroom(t *testing.T) {
 
 	stage1 := filepath.Join(st.IncomingTmpDir(), "tmp1")
 	_ = os.WriteFile(stage1, []byte("hello bmw"), 0o640)
-	d1, err := st.DeliverIncomingFile(stage1, appDest, "trip.txt", "text/plain", "Phone", "ab12", owner)
+	d1, err := st.DeliverIncomingFile(stage1, appDataDir, "received", "trip.txt", "text/plain", "Phone", "ab12", owner)
 	if err != nil {
 		t.Fatalf("DeliverIncomingFile #1: %v", err)
 	}
@@ -290,7 +293,7 @@ func TestDirectDeliveryDeduplicationAndDiskHeadroom(t *testing.T) {
 
 	stage2 := filepath.Join(st.IncomingTmpDir(), "tmp2")
 	_ = os.WriteFile(stage2, []byte("hello bmw 2"), 0o640)
-	d2, err := st.DeliverIncomingFile(stage2, appDest, "trip.txt", "", "Phone", "ab12", owner)
+	d2, err := st.DeliverIncomingFile(stage2, appDataDir, "received", "trip.txt", "", "Phone", "ab12", owner)
 	if err != nil {
 		t.Fatalf("DeliverIncomingFile #2: %v", err)
 	}
@@ -302,13 +305,97 @@ func TestDirectDeliveryDeduplicationAndDiskHeadroom(t *testing.T) {
 	settings.mu.Lock()
 	settings.cur.MinFreeBytes = 1 << 60 // 1 EiB -> impossible free space
 	settings.mu.Unlock()
-	if err := st.CheckSpace(appDest, 1024); err == nil {
+	if err := st.CheckSpace(appDataDir, 1024); err == nil {
 		t.Fatalf("expected CheckSpace failure when MinFreeBytes exceeds free disk space")
 	}
 	stage3 := filepath.Join(st.IncomingTmpDir(), "tmp3")
 	_ = os.WriteFile(stage3, []byte("blocked"), 0o640)
-	if _, err := st.DeliverIncomingFile(stage3, appDest, "blocked.txt", "text/plain", "Phone", "ab12", owner); err == nil {
+	if _, err := st.DeliverIncomingFile(stage3, appDataDir, "received", "blocked.txt", "text/plain", "Phone", "ab12", owner); err == nil {
 		t.Fatalf("expected DeliverIncomingFile to fail when free space headroom is insufficient")
+	}
+}
+
+func TestDeliverIncomingFileBlocksSymlinkSwapAndNoOverwrite(t *testing.T) {
+	dataDir := t.TempDir()
+	oapRoot := t.TempDir()
+	outsideDir := t.TempDir()
+	appDataDir := filepath.Join(oapRoot, "oap_12305", "data")
+	if err := os.MkdirAll(appDataDir, 0o750); err != nil {
+		t.Fatalf("mkdir appDataDir: %v", err)
+	}
+
+	settings, err := LoadSettingsStore(dataDir)
+	if err != nil {
+		t.Fatalf("LoadSettingsStore: %v", err)
+	}
+	settings.mu.Lock()
+	settings.cur.MinFreeBytes = 0
+	settings.mu.Unlock()
+	st, err := NewStorage(dataDir, settings)
+	if err != nil {
+		t.Fatalf("NewStorage: %v", err)
+	}
+
+	owner := PeerIdentity{UID: 12305, GID: 12305, AppID: "localsend"}
+	resolver := &PeerResolver{OAPRoot: oapRoot, MainAppUID: 12201}
+
+	// ValidateReceiveDir succeeds before swap.
+	validatedRoot, cleanSub, err := resolver.ValidateReceiveDir(owner, "received")
+	if err != nil || validatedRoot != appDataDir || cleanSub != "received" {
+		t.Fatalf("ValidateReceiveDir failed: root=%q sub=%q err=%v", validatedRoot, cleanSub, err)
+	}
+
+	// Swap destination subdir to a symlink pointing outside appDataDir AFTER validation.
+	swappedSub := filepath.Join(appDataDir, "received")
+	if err := os.Symlink(outsideDir, swappedSub); err != nil {
+		t.Fatalf("symlink swap: %v", err)
+	}
+
+	stage1 := filepath.Join(st.IncomingTmpDir(), "swap1")
+	_ = os.WriteFile(stage1, []byte("payload"), 0o640)
+	if _, err := st.DeliverIncomingFile(stage1, validatedRoot, cleanSub, "escape.txt", "text/plain", "Phone", "ab12", owner); err == nil {
+		t.Fatalf("expected DeliverIncomingFile to fail after destination symlink swap")
+	}
+	// Nothing must be written outside appDataDir and staging must be removed.
+	if entries, _ := os.ReadDir(outsideDir); len(entries) != 0 {
+		t.Fatalf("expected outsideDir untouched, found %d entries", len(entries))
+	}
+	if _, err := os.Stat(stage1); !os.IsNotExist(err) {
+		t.Fatalf("expected staging file removed after failed delivery")
+	}
+
+	// Replace symlink with a real directory, then pre-plant a symlink at target filename pointing outside.
+	_ = os.Remove(swappedSub)
+	if err := os.MkdirAll(swappedSub, 0o750); err != nil {
+		t.Fatalf("mkdir received: %v", err)
+	}
+	victim := filepath.Join(outsideDir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("original-secret"), 0o640); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	if err := os.Symlink(victim, filepath.Join(swappedSub, "trip.txt")); err != nil {
+		t.Fatalf("symlink trip.txt: %v", err)
+	}
+
+	stage2 := filepath.Join(st.IncomingTmpDir(), "swap2")
+	_ = os.WriteFile(stage2, []byte("new-upload"), 0o640)
+	del, err := st.DeliverIncomingFile(stage2, validatedRoot, cleanSub, "trip.txt", "text/plain", "Phone", "ab12", owner)
+	if err != nil {
+		t.Fatalf("DeliverIncomingFile with colliding symlink failed: %v", err)
+	}
+	if del.FileName != "trip (1).txt" {
+		t.Fatalf("expected deduplicated name trip (1).txt, got %+v", del)
+	}
+	rawVictim, _ := os.ReadFile(victim)
+	if string(rawVictim) != "original-secret" {
+		t.Fatalf("victim outside file was modified: %q", string(rawVictim))
+	}
+	// Verify no .part leftovers remain in swappedSub.
+	entries, _ := os.ReadDir(swappedSub)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".part.") {
+			t.Fatalf("leftover part file found: %s", e.Name())
+		}
 	}
 }
 
@@ -1429,8 +1516,18 @@ type testRPCClient struct {
 	async   bool
 }
 
+func ensureTestAppDataDir(t *testing.T, d *Daemon, peer PeerIdentity) {
+	t.Helper()
+	if peer.UID > 0 && d != nil && d.resolver != nil {
+		if err := os.MkdirAll(d.resolver.AppDataDir(peer.UID), 0o750); err != nil {
+			t.Fatalf("mkdir test app data dir: %v", err)
+		}
+	}
+}
+
 func newTestRPCClientAs(t *testing.T, d *Daemon, peer PeerIdentity) *testRPCClient {
 	t.Helper()
+	ensureTestAppDataDir(t, d, peer)
 	clientEnd, serverEnd := net.Pipe()
 	go d.ServeConn(serverEnd, peer)
 	return &testRPCClient{conn: clientEnd, rd: bufio.NewReaderSize(clientEnd, 64*1024)}
@@ -1438,6 +1535,7 @@ func newTestRPCClientAs(t *testing.T, d *Daemon, peer PeerIdentity) *testRPCClie
 
 func newTestRPCClientWithEvents(t *testing.T, d *Daemon, peer PeerIdentity, events chan IPCResponse) *testRPCClient {
 	t.Helper()
+	ensureTestAppDataDir(t, d, peer)
 	clientEnd, serverEnd := net.Pipe()
 	go d.ServeConn(serverEnd, peer)
 	c := &testRPCClient{
