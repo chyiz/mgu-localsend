@@ -1605,6 +1605,63 @@ func TestDiagnosticLoggingIPCAndTail(t *testing.T) {
 	}
 }
 
+func TestIPCBoundedRequestLineRejectsOversizedPayload(t *testing.T) {
+	d, cleanup := startTestDaemon(t, t.TempDir(), &spyFirewall{}, newMemNet(), 54620, 0, nil)
+	defer cleanup()
+
+	srvConn, cliConn := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		d.ServeConn(srvConn, PeerIdentity{UID: 12320, GID: 12320, AppID: "localsend"})
+		close(done)
+	}()
+
+	// Stream 1 MiB without a newline in a goroutine while reading the 413 reply.
+	writeDone := make(chan error, 1)
+	go func() {
+		chunk := bytes.Repeat([]byte("a"), 32<<10)
+		for i := 0; i < 32; i++ {
+			if _, err := cliConn.Write(chunk); err != nil {
+				writeDone <- err
+				return
+			}
+		}
+		writeDone <- nil
+	}()
+
+	_ = cliConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	rd := bufio.NewReader(cliConn)
+	line, err := rd.ReadString('\n')
+	if err != nil {
+		t.Fatalf("expected 413 reply before close, got read err: %v", err)
+	}
+	var resp IPCResponse
+	if err := json.Unmarshal([]byte(line), &resp); err != nil {
+		t.Fatalf("unmarshal 413 reply: %v (line=%q)", err, line)
+	}
+	if resp.OK || resp.Status != 413 || resp.Code != "request_too_large" {
+		t.Fatalf("expected 413 request_too_large, got %+v", resp)
+	}
+	// Server must close the connection and drop the client cleanly.
+	_, err = rd.ReadString('\n')
+	if err == nil {
+		t.Fatalf("expected EOF/closed connection after 413")
+	}
+	_ = cliConn.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("ServeConn did not exit after oversized line")
+	}
+	<-writeDone
+	d.mu.Lock()
+	remaining := len(d.clients)
+	d.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 remaining clients, got %d", remaining)
+	}
+}
+
 func (c *testRPCClient) Close() { _ = c.conn.Close() }
 
 func (c *testRPCClient) call(t *testing.T, req IPCRequest) IPCResponse {

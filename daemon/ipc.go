@@ -4,8 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net"
 	"path/filepath"
 	"sort"
@@ -64,12 +64,17 @@ type Daemon struct {
 	listenTCPFn func(bindIP net.IP, port int) (net.Listener, int, error)
 }
 
+type ipcOutbound struct {
+	raw  []byte
+	done chan struct{}
+}
+
 type ipcClient struct {
 	id          string
 	conn        net.Conn
 	peer        PeerIdentity
 	connectedAt int64
-	sendCh      chan []byte
+	sendCh      chan ipcOutbound
 	doneCh      chan struct{}
 	closeOnce   sync.Once
 	leases      map[string]struct{} // discovery/send lease IDs held by this client
@@ -150,7 +155,11 @@ type IPCFileSpec struct {
 	MimeType string `json:"mimeType,omitempty"`
 }
 
-const maxSendBatchFiles = 64
+const (
+	maxSendBatchFiles = 64
+	ipcReaderInitBuf  = 64 << 10
+	ipcMaxRequestLine = 256 << 10
+)
 
 // IPCRequest is one newline-delimited JSON command from an OAP app.
 type IPCRequest struct {
@@ -182,7 +191,8 @@ type IPCResponse struct {
 	RID      string          `json:"rid,omitempty"`
 	Type     string          `json:"type,omitempty"` // "reply", "state", "transfer_done", "receive_revoked"
 	OK       bool            `json:"ok"`
-	Status   int             `json:"status,omitempty"` // 403, 409, 400 on error
+	Status   int             `json:"status,omitempty"` // 403, 409, 400, 413 on error
+	Code     string          `json:"code,omitempty"`
 	Error    string          `json:"error,omitempty"`
 	Reason   string          `json:"reason,omitempty"`
 	Version  string          `json:"version,omitempty"`
@@ -537,15 +547,16 @@ func (d *Daemon) broadcastEvent(ev IPCResponse) {
 }
 
 func (c *ipcClient) enqueueRaw(raw []byte, droppable bool) {
+	item := ipcOutbound{raw: raw}
 	if droppable {
 		select {
-		case c.sendCh <- raw:
+		case c.sendCh <- item:
 		default:
 		}
 		return
 	}
 	select {
-	case c.sendCh <- raw:
+	case c.sendCh <- item:
 	case <-c.doneCh:
 	}
 }
@@ -558,12 +569,39 @@ func (c *ipcClient) writeJSON(resp IPCResponse) {
 	c.enqueueRaw(append(raw, '\n'), false)
 }
 
+func (c *ipcClient) writeJSONAndFlush(resp IPCResponse, timeout time.Duration) {
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	done := make(chan struct{})
+	item := ipcOutbound{raw: append(raw, '\n'), done: done}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case c.sendCh <- item:
+	case <-c.doneCh:
+		return
+	case <-timer.C:
+		return
+	}
+	select {
+	case <-done:
+	case <-c.doneCh:
+	case <-timer.C:
+	}
+}
+
 func (c *ipcClient) writeLoop() {
 	for {
 		select {
-		case raw := <-c.sendCh:
+		case item := <-c.sendCh:
 			_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-			if _, err := c.conn.Write(raw); err != nil {
+			_, err := c.conn.Write(item.raw)
+			if item.done != nil {
+				close(item.done)
+			}
+			if err != nil {
 				_ = c.conn.Close()
 				return
 			}
@@ -592,7 +630,7 @@ func (d *Daemon) ServeConn(conn net.Conn, peer PeerIdentity) {
 		conn:        conn,
 		peer:        peer,
 		connectedAt: time.Now().UnixMilli(),
-		sendCh:      make(chan []byte, 32),
+		sendCh:      make(chan ipcOutbound, 32),
 		doneCh:      make(chan struct{}),
 		leases:      map[string]struct{}{},
 		subscribe:   true,
@@ -615,22 +653,16 @@ func (d *Daemon) ServeConn(conn net.Conn, peer PeerIdentity) {
 		d.resetIdleTimer()
 	}()
 
-	reader := bufio.NewReaderSize(conn, 64*1024)
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			if err != io.EOF {
-				// Client closed or timed out.
-			}
-			return
-		}
-		line = strings.TrimSpace(line)
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, ipcReaderInitBuf), ipcMaxRequestLine)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
 		var req IPCRequest
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			client.writeJSON(IPCResponse{Type: "reply", OK: false, Status: 400, Error: "invalid json request"})
+			client.writeJSON(IPCResponse{Type: "reply", OK: false, Status: 400, Code: "invalid_request", Error: "invalid json request"})
 			continue
 		}
 		t0 := time.Now()
@@ -643,6 +675,20 @@ func (d *Daemon) ServeConn(conn net.Conn, peer PeerIdentity) {
 			dlog.Debugf("ipc op=%s app=%s ok=true dur=%s", req.Op, client.peer.AppID, time.Since(t0).Round(time.Millisecond))
 		}
 		client.writeJSON(resp)
+	}
+	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			dlog.Warnf("ipc request too large client=%s app=%s", client.id, client.peer.AppID)
+			client.writeJSONAndFlush(IPCResponse{
+				Type:   "reply",
+				OK:     false,
+				Status: 413,
+				Code:   "request_too_large",
+				Error:  "request exceeds maximum line size",
+			}, 500*time.Millisecond)
+		} else {
+			dlog.Debugf("ipc read error client=%s app=%s: %v", client.id, client.peer.AppID, err)
+		}
 	}
 }
 
