@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -89,15 +90,44 @@ func LoadSettingsStore(dataDir string) (*SettingsStore, error) {
 	return s, nil
 }
 
-func sanitizeAlias(a string) string {
-	a = strings.TrimSpace(a)
-	if len(a) > 40 {
-		a = a[:40]
+// isBidiControl reports whether r is a Unicode bidirectional override/isolate/mark character.
+func isBidiControl(r rune) bool {
+	return (r >= 0x202A && r <= 0x202E) ||
+		(r >= 0x2066 && r <= 0x2069) ||
+		r == 0x200E || r == 0x200F || r == 0x061C
+}
+
+// truncateUTF8 truncates s to at most maxBytes without splitting a multi-byte UTF-8 rune.
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
 	}
-	if a == "" {
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}
+
+// sanitizeDisplayLabel strips control chars (including DEL) and bidi overrides, trims spaces,
+// and truncates cleanly on a UTF-8 rune boundary.
+func sanitizeDisplayLabel(s string, maxBytes int) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7F || isBidiControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	cleaned = strings.TrimSpace(cleaned)
+	return strings.TrimSpace(truncateUTF8(cleaned, maxBytes))
+}
+
+func sanitizeAlias(a string) string {
+	out := sanitizeDisplayLabel(a, 40)
+	if out == "" {
 		return GenerateRandomAlias()
 	}
-	return a
+	return out
 }
 
 // Snapshot returns a copy of global settings.
@@ -147,14 +177,19 @@ func (s *SettingsStore) AppSnapshot(appID string) (bool, []TrustedDevice) {
 }
 
 // SetAlias updates the car's global LocalSend alias (callable by any app).
-func (s *SettingsStore) SetAlias(alias string) (string, error) {
+// Returns (alias, changed, err) and skips persisting when unchanged.
+func (s *SettingsStore) SetAlias(alias string) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.cur.Alias = sanitizeAlias(alias)
-	if err := s.saveLocked(); err != nil {
-		return s.cur.Alias, err
+	next := sanitizeAlias(alias)
+	if next == s.cur.Alias {
+		return s.cur.Alias, false, nil
 	}
-	return s.cur.Alias, nil
+	s.cur.Alias = next
+	if err := s.saveLocked(); err != nil {
+		return s.cur.Alias, true, err
+	}
+	return s.cur.Alias, true, nil
 }
 
 // RegenerateAlias assigns a new random LocalSend-style car name (different from the current one).

@@ -20,8 +20,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestIdentityAndRandomAlias(t *testing.T) {
@@ -66,9 +68,9 @@ func TestSettingsStorePerAppTrustAndGlobalAlias(t *testing.T) {
 		t.Fatalf("RegenerateAlias: got %q (prev %q), err=%v", nextAlias, snap.Alias, err)
 	}
 
-	customAlias, err := s.SetAlias("  BMW M340i  ")
-	if err != nil || customAlias != "BMW M340i" {
-		t.Fatalf("SetAlias: got %q err=%v", customAlias, err)
+	customAlias, changed, err := s.SetAlias("  BMW M340i  ")
+	if err != nil || !changed || customAlias != "BMW M340i" {
+		t.Fatalf("SetAlias: got %q changed=%v err=%v", customAlias, changed, err)
 	}
 
 	fp := strings.Repeat("AB", 32)
@@ -1659,6 +1661,121 @@ func TestIPCBoundedRequestLineRejectsOversizedPayload(t *testing.T) {
 	d.mu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("expected 0 remaining clients, got %d", remaining)
+	}
+}
+
+func TestRejectUnidentifiedPeersAndAliasGuardrails(t *testing.T) {
+	// 1. PeerResolver.Identify failure must close connection immediately without serving.
+	dataDir := t.TempDir()
+	d, cleanup := startTestDaemon(t, dataDir, &spyFirewall{}, newMemNet(), 54621, 0, nil)
+	defer cleanup()
+
+	d.resolver.getPeerCredFn = func(*net.UnixConn) (int, int, int, error) {
+		return 0, 0, 0, fmt.Errorf("simulated SO_PEERCRED failure")
+	}
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	f0 := os.NewFile(uintptr(fds[0]), "sock0")
+	f1 := os.NewFile(uintptr(fds[1]), "sock1")
+	conn0, err := net.FileConn(f0)
+	_ = f0.Close()
+	if err != nil {
+		_ = f1.Close()
+		t.Fatalf("fileconn0: %v", err)
+	}
+	conn1, err := net.FileConn(f1)
+	_ = f1.Close()
+	if err != nil {
+		_ = conn0.Close()
+		t.Fatalf("fileconn1: %v", err)
+	}
+	defer conn1.Close()
+
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		d.handleClient(conn0.(*net.UnixConn))
+	}()
+	_ = conn1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 64)
+	if n, rerr := conn1.Read(buf); n != 0 || rerr == nil {
+		t.Fatalf("expected immediate close on cred failure, got n=%d err=%v", n, rerr)
+	}
+	<-acceptDone
+
+	// ServeConn also rejects negative UID or unknown AppID directly.
+	srvBad, cliBad := net.Pipe()
+	go d.ServeConn(srvBad, PeerIdentity{UID: -1, GID: -1, AppID: "unknown"})
+	_ = cliBad.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, rerr := cliBad.Read(buf); n != 0 || rerr == nil {
+		t.Fatalf("expected ServeConn to close unknown peer, got n=%d err=%v", n, rerr)
+	}
+	_ = cliBad.Close()
+
+	// 2. Alias sanitization: strip control chars, DEL, bidi overrides, and truncate on valid UTF-8 boundary.
+	dirty := "BMW\x00\x1f\x7f\u202eM5\u2066\t 日本語テスト文字列あいうえおかきくけこさしすせそ"
+	sanitized := sanitizeAlias(dirty)
+	if !utf8.ValidString(sanitized) {
+		t.Fatalf("sanitized alias is invalid UTF-8: %q", sanitized)
+	}
+	if len(sanitized) > 40 {
+		t.Fatalf("sanitized alias exceeds 40 bytes: %d", len(sanitized))
+	}
+	if strings.ContainsAny(sanitized, "\x00\x1f\x7f\t\u202e\u2066") {
+		t.Fatalf("sanitized alias still contains control/bidi chars: %q", sanitized)
+	}
+
+	// 3. Unchanged alias skips disk write and does not consume rate limit; >10/min returns 429 rate_limited.
+	appClient := newTestRPCClientAs(t, d, PeerIdentity{UID: 12321, GID: 12321, AppID: "picture_frame"})
+	defer appClient.Close()
+	lsClient := newTestRPCClientAs(t, d, PeerIdentity{UID: 12322, GID: 12322, AppID: "localsend"})
+	defer lsClient.Close()
+
+	first := "Alpine Tourer"
+	r1 := appClient.call(t, IPCRequest{Op: "set_alias", Alias: &first})
+	if !r1.OK || r1.State == nil || r1.State.Alias != first {
+		t.Fatalf("initial set_alias failed: %+v", r1)
+	}
+	settingsPath := filepath.Join(dataDir, "settings.json")
+	stBefore, err := os.Stat(settingsPath)
+	if err != nil {
+		t.Fatalf("stat settings.json: %v", err)
+	}
+	// Repeating the same alias 15 times must neither write disk nor trip the 10/min rate limit.
+	for i := 0; i < 15; i++ {
+		rs := appClient.call(t, IPCRequest{Op: "set_alias", Alias: &first})
+		if !rs.OK || rs.State.Alias != first {
+			t.Fatalf("unchanged set_alias #%d failed: %+v", i, rs)
+		}
+	}
+	stAfter, err := os.Stat(settingsPath)
+	if err != nil {
+		t.Fatalf("stat settings.json after unchanged: %v", err)
+	}
+	if !stAfter.ModTime().Equal(stBefore.ModTime()) {
+		t.Fatalf("expected unchanged set_alias to skip disk write")
+	}
+
+	// Debug snapshot tracks who changed the alias.
+	dbg := lsClient.call(t, IPCRequest{Op: "debug_status"})
+	if !dbg.OK || dbg.Debug == nil || dbg.Debug.AliasChangedBy != "picture_frame" || dbg.Debug.AliasChangedAt == 0 {
+		t.Fatalf("expected debug_status alias audit fields, got %+v", dbg.Debug)
+	}
+
+	// 9 more distinct mutations succeed (total 10 in window), 11th returns 429 rate_limited.
+	for i := 0; i < 9; i++ {
+		nm := fmt.Sprintf("BMW Car %d", i)
+		r := appClient.call(t, IPCRequest{Op: "set_alias", Alias: &nm})
+		if !r.OK {
+			t.Fatalf("alias change #%d unexpectedly failed: %+v", i+2, r)
+		}
+	}
+	over := "BMW Car Over"
+	rOver := appClient.call(t, IPCRequest{Op: "set_alias", Alias: &over})
+	if rOver.OK || rOver.Status != 429 || rOver.Code != "rate_limited" {
+		t.Fatalf("expected 429 rate_limited on 11th alias mutation, got %+v", rOver)
 	}
 }
 

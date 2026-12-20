@@ -57,13 +57,18 @@ type PeerResolver struct {
 	USBRoot       string   // default /media
 	DaemonDataDir string   // default /var/opt/mgu-localsend (always denied to non-root peers)
 	SharedRoots   []string // default ["/var/opt/hdshare", "/mnt/share"] (requires POSIX DAC/ACL read check)
+	getPeerCredFn func(*net.UnixConn) (int, int, int, error)
 }
 
 // Identify reads kernel peer credentials from a UnixConn and maps UID -> OAP AppID.
-func (r *PeerResolver) Identify(conn *net.UnixConn) PeerIdentity {
-	uid, gid, pid, err := getPeerCred(conn)
+func (r *PeerResolver) Identify(conn *net.UnixConn) (PeerIdentity, error) {
+	fn := r.getPeerCredFn
+	if fn == nil {
+		fn = getPeerCred
+	}
+	uid, gid, pid, err := fn(conn)
 	if err != nil {
-		return PeerIdentity{UID: -1, GID: -1, PID: -1, AppID: "unknown"}
+		return PeerIdentity{}, fmt.Errorf("read peer credentials: %w", err)
 	}
 	p := PeerIdentity{
 		UID:    uid,
@@ -73,13 +78,13 @@ func (r *PeerResolver) Identify(conn *net.UnixConn) PeerIdentity {
 	}
 	if uid == 0 {
 		p.AppID = "root"
-		return p
+		return p, nil
 	}
 	p.AppID = r.lookupAppID(uid)
 	if p.AppID == "" {
 		p.AppID = fmt.Sprintf("uid_%d", uid)
 	}
-	return p
+	return p, nil
 }
 
 // lookupAppID scans MainApp's app registry (/var/opt/public/oap/oap_12201/data/apps/*.json)

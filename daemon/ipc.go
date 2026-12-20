@@ -58,10 +58,12 @@ type Daemon struct {
 	discoveryLeases map[string]*time.Timer // leaseID -> expiry timer
 
 	// IPC state
-	clients     map[*ipcClient]struct{}
-	idleTimer   *time.Timer
-	stopped     bool
-	listenTCPFn func(bindIP net.IP, port int) (net.Listener, int, error)
+	clients        map[*ipcClient]struct{}
+	idleTimer      *time.Timer
+	stopped        bool
+	aliasChangedBy string
+	aliasChangedAt int64
+	listenTCPFn    func(bindIP net.IP, port int) (net.Listener, int, error)
 }
 
 type ipcOutbound struct {
@@ -78,6 +80,7 @@ type ipcClient struct {
 	doneCh      chan struct{}
 	closeOnce   sync.Once
 	leases      map[string]struct{} // discovery/send lease IDs held by this client
+	aliasTimes  []time.Time         // sliding 60s window of persisted alias mutations
 	subscribe   bool
 }
 
@@ -146,6 +149,8 @@ type DebugSnapshot struct {
 	ReceiveLease      *DebugReceiveInfo  `json:"receiveLease,omitempty"`
 	ActiveTransfer    *DebugTransferInfo `json:"activeTransfer,omitempty"`
 	ConnectedClients  []DebugClientInfo  `json:"connectedClients"`
+	AliasChangedBy    string             `json:"aliasChangedBy,omitempty"`
+	AliasChangedAt    int64              `json:"aliasChangedAt,omitempty"`
 }
 
 // IPCFileSpec describes one file entry in a multi-file send_multiple_files request.
@@ -159,6 +164,8 @@ const (
 	maxSendBatchFiles = 64
 	ipcReaderInitBuf  = 64 << 10
 	ipcMaxRequestLine = 256 << 10
+	aliasMaxPerMinute = 10
+	aliasRateWindow   = time.Minute
 )
 
 // IPCRequest is one newline-delimited JSON command from an OAP app.
@@ -619,12 +626,22 @@ func (c *ipcClient) close() {
 }
 
 func (d *Daemon) handleClient(conn *net.UnixConn) {
-	peer := d.resolver.Identify(conn)
+	peer, err := d.resolver.Identify(conn)
+	if err != nil {
+		dlog.Warnf("ipc rejected unidentified peer: %v", err)
+		_ = conn.Close()
+		return
+	}
 	d.ServeConn(conn, peer)
 }
 
 // ServeConn handles one NDJSON IPC stream (used by both Unix sockets and in-memory tests).
 func (d *Daemon) ServeConn(conn net.Conn, peer PeerIdentity) {
+	if peer.UID < 0 || strings.TrimSpace(peer.AppID) == "" || peer.AppID == "unknown" {
+		dlog.Warnf("ipc rejected unidentified peer uid=%d app=%q", peer.UID, peer.AppID)
+		_ = conn.Close()
+		return
+	}
 	client := &ipcClient{
 		id:          "cli_" + randomID(6),
 		conn:        conn,
@@ -788,21 +805,36 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 
 	case "set_alias":
 		if req.Alias == nil {
-			return IPCResponse{OK: false, Status: 400, Error: "missing alias"}
+			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "missing alias"}
 		}
-		updatedAlias, err := d.settings.SetAlias(*req.Alias)
+		candidate := sanitizeAlias(*req.Alias)
+		if candidate == d.settings.Snapshot().Alias {
+			st := d.SnapshotForClient(c)
+			return IPCResponse{OK: true, State: &st}
+		}
+		if !c.allowAliasMutation(time.Now()) {
+			return IPCResponse{OK: false, Status: 429, Code: "rate_limited", Error: "too many alias changes; please wait"}
+		}
+		updatedAlias, changed, err := d.settings.SetAlias(*req.Alias)
 		if err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
+			return IPCResponse{OK: false, Status: 500, Code: "internal", Error: err.Error()}
 		}
-		d.applyUpdatedAlias(updatedAlias)
+		if changed {
+			d.recordAliasChange(c.peer.AppID, updatedAlias)
+			d.applyUpdatedAlias(updatedAlias)
+		}
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, State: &st}
 
 	case "new_random_name":
+		if !c.allowAliasMutation(time.Now()) {
+			return IPCResponse{OK: false, Status: 429, Code: "rate_limited", Error: "too many alias changes; please wait"}
+		}
 		updatedAlias, err := d.settings.RegenerateAlias()
 		if err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
+			return IPCResponse{OK: false, Status: 500, Code: "internal", Error: err.Error()}
 		}
+		d.recordAliasChange(c.peer.AppID, updatedAlias)
 		d.applyUpdatedAlias(updatedAlias)
 		st := d.SnapshotForClient(c)
 		return IPCResponse{OK: true, State: &st}
@@ -869,6 +901,31 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 	default:
 		return IPCResponse{OK: false, Status: 400, Error: "unknown operation: " + req.Op}
 	}
+}
+
+func (c *ipcClient) allowAliasMutation(now time.Time) bool {
+	cutoff := now.Add(-aliasRateWindow)
+	kept := c.aliasTimes[:0]
+	for _, ts := range c.aliasTimes {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	c.aliasTimes = kept
+	if len(c.aliasTimes) >= aliasMaxPerMinute {
+		return false
+	}
+	c.aliasTimes = append(c.aliasTimes, now)
+	return true
+}
+
+func (d *Daemon) recordAliasChange(appID, alias string) {
+	nowMs := time.Now().UnixMilli()
+	d.mu.Lock()
+	d.aliasChangedBy = appID
+	d.aliasChangedAt = nowMs
+	d.mu.Unlock()
+	dlog.Infof("alias changed by app=%s alias=%q", appID, alias)
 }
 
 func (d *Daemon) applyUpdatedAlias(alias string) {
@@ -1250,6 +1307,8 @@ func (d *Daemon) buildDebugSnapshot() DebugSnapshot {
 			OwnsReceive:     rcvOwnerID != "" && cl.id == rcvOwnerID,
 		})
 	}
+	aliasChangedBy := d.aliasChangedBy
+	aliasChangedAt := d.aliasChangedAt
 	d.mu.Unlock()
 
 	sort.Slice(clients, func(i, j int) bool {
@@ -1287,6 +1346,8 @@ func (d *Daemon) buildDebugSnapshot() DebugSnapshot {
 		ReceiveLease:      rcvInfo,
 		ActiveTransfer:    trInfo,
 		ConnectedClients:  clients,
+		AliasChangedBy:    aliasChangedBy,
+		AliasChangedAt:    aliasChangedAt,
 	}
 }
 
