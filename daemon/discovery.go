@@ -59,6 +59,7 @@ type Discovery struct {
 	running     bool
 	deviceModel string
 	peers       map[string]PeerInfo
+	peerNotify  chan struct{} // closed & replaced under mu whenever peers change or Stop runs
 }
 
 // NewDiscovery creates a discovery controller (starts stopped until Start() is called).
@@ -75,7 +76,16 @@ func NewDiscovery(iface string, port int, identity *Identity, settings *Settings
 		onPeerChange: onPeerChange,
 		deviceModel:  "BMW iDrive",
 		peers:        map[string]PeerInfo{},
+		peerNotify:   make(chan struct{}),
 	}
+}
+
+// wakePeerWaitersLocked broadcasts to all WaitForPeer goroutines. Caller must hold d.mu.
+func (d *Discovery) wakePeerWaitersLocked() {
+	if d.peerNotify != nil {
+		close(d.peerNotify)
+	}
+	d.peerNotify = make(chan struct{})
 }
 
 // SetDialContext overrides the outbound dialer used for HTTP /register discovery (used in tests).
@@ -230,6 +240,7 @@ func (d *Discovery) Stop() {
 	d.multicast = nil
 	d.httpDisc = nil
 	d.peers = map[string]PeerInfo{}
+	d.wakePeerWaitersLocked()
 	d.mu.Unlock()
 
 	if cancel != nil {
@@ -391,6 +402,9 @@ func (d *Discovery) RecordDevice(dev *lgmodel.Device) (PeerInfo, bool) {
 	}
 	d.peers[id] = peer
 	changed := !existed || prev.Alias != peer.Alias || prev.IP != peer.IP || prev.Port != peer.Port || prev.Protocol != peer.Protocol || prev.DeviceModel != peer.DeviceModel
+	if changed {
+		d.wakePeerWaitersLocked()
+	}
 	d.mu.Unlock()
 
 	if changed && d.onPeerChange != nil {
@@ -428,6 +442,29 @@ func (d *Discovery) GetPeer(id string) (PeerInfo, bool) {
 	p, ok := d.peers[id]
 	d.mu.RUnlock()
 	return p, ok
+}
+
+// WaitForPeer blocks until peerID appears in the discovery table, discovery stops, or ctx finishes.
+func (d *Discovery) WaitForPeer(ctx context.Context, peerID string) (PeerInfo, bool) {
+	for {
+		d.mu.RLock()
+		if p, ok := d.peers[peerID]; ok {
+			d.mu.RUnlock()
+			return p, true
+		}
+		if !d.running {
+			d.mu.RUnlock()
+			return PeerInfo{}, false
+		}
+		ch := d.peerNotify
+		d.mu.RUnlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return d.GetPeer(peerID)
+		}
+	}
 }
 
 func (d *Discovery) keepAliveLoop(ctx context.Context) {

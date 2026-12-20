@@ -62,8 +62,9 @@ type ActiveTransfer struct {
 	BytesDone     int64  `json:"bytesDone"`
 	BytesTotal    int64  `json:"bytesTotal"`
 	Percent       int    `json:"percent"`
-	State         string `json:"state"` // "waiting", "transferring", "done", "cancelled", "error"
+	State         string `json:"state"` // "waiting", "transferring", "done", "partial", "cancelled", "error"
 	Error         string `json:"error,omitempty"`
+	ErrorCode     string `json:"errorCode,omitempty"`
 	ownerClientID string
 	ownerApp      string
 }
@@ -238,6 +239,7 @@ func (p *ProtocolEngine) onInboundStalled(transferID string) {
 	}
 	stalledTr.State = "error"
 	stalledTr.Error = "Transfer timed out"
+	stalledTr.ErrorCode = "timeout"
 	p.inbound = nil
 	p.activeTr = nil
 	p.mu.Unlock()
@@ -654,6 +656,7 @@ func (p *ProtocolEngine) CancelTransferForClient(callerClientID string) (int, er
 		cancelledTr := *p.activeTr
 		cancelledTr.State = "cancelled"
 		cancelledTr.Error = "Transfer cancelled"
+		cancelledTr.ErrorCode = "cancelled"
 		var cancelSessID string
 		var delivered []DeliveredFile
 		if p.inbound != nil {
@@ -1045,6 +1048,11 @@ func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 					tr.State = "error"
 				}
 				tr.Error = p.inbound.lastErr
+				if strings.Contains(strings.ToLower(p.inbound.lastErr), "free disk space") {
+					tr.ErrorCode = "disk_full"
+				} else {
+					tr.ErrorCode = "delivery_failed"
+				}
 			}
 			doneTr = &tr
 			deliveredBatch = append([]DeliveredFile(nil), p.inbound.delivered...)
@@ -1094,6 +1102,7 @@ func (p *ProtocolEngine) handleCancelledEvent(sessionID, by string) {
 		}
 	}
 	cancelledTr.State = "cancelled"
+	cancelledTr.ErrorCode = "cancelled"
 	if by == "sender" {
 		cancelledTr.Error = "Cancelled by sender"
 	} else {
@@ -1154,28 +1163,30 @@ func (p *ProtocolEngine) SendFiles(ctx context.Context, peer PeerInfo, specs []S
 }
 
 type armResult struct {
-	status int
-	err    error
+	status     int
+	code       string
+	transferID string
+	err        error
 }
 
 func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, specs []SendSpec, ownerID, ownerApp string, onArmed chan<- armResult) (ActiveTransfer, error) {
 	defer closeSendSpecs(specs)
 
-	signalArmed := func(status int, err error) {
+	signalArmed := func(status int, code, transferID string, err error) {
 		if onArmed != nil {
-			onArmed <- armResult{status: status, err: err}
+			onArmed <- armResult{status: status, code: code, transferID: transferID, err: err}
 			onArmed = nil
 		}
 	}
 
 	if len(specs) == 0 {
 		err := fmt.Errorf("no files selected")
-		signalArmed(400, err)
+		signalArmed(400, "invalid_request", "", err)
 		return ActiveTransfer{}, err
 	}
 	if !strings.EqualFold(peer.Protocol, "https") {
 		err := fmt.Errorf("Encryption must be enabled on the receiving device")
-		signalArmed(403, err)
+		signalArmed(403, "insecure_peer", "", err)
 		return ActiveTransfer{}, err
 	}
 
@@ -1194,7 +1205,7 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 				info, err := sp.File.Stat()
 				if err != nil {
 					wrapped := fmt.Errorf("cannot read %s: %w", sp.FileName, err)
-					signalArmed(400, wrapped)
+					signalArmed(400, "invalid_request", "", wrapped)
 					return ActiveTransfer{}, wrapped
 				}
 				size = info.Size()
@@ -1202,7 +1213,7 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 			}
 			if size < 0 || size > math.MaxInt64-totalBytes {
 				err := fmt.Errorf("file batch size exceeds limit")
-				signalArmed(400, err)
+				signalArmed(400, "invalid_request", "", err)
 				return ActiveTransfer{}, err
 			}
 			totalBytes += size
@@ -1218,12 +1229,12 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 		info, err := os.Stat(sp.Path)
 		if err != nil {
 			wrapped := fmt.Errorf("cannot read %s: %w", sp.FileName, err)
-			signalArmed(400, wrapped)
+			signalArmed(400, "invalid_request", "", wrapped)
 			return ActiveTransfer{}, wrapped
 		}
 		if info.Size() < 0 || info.Size() > math.MaxInt64-totalBytes {
 			err := fmt.Errorf("file batch size exceeds limit")
-			signalArmed(400, err)
+			signalArmed(400, "invalid_request", "", err)
 			return ActiveTransfer{}, err
 		}
 		totalBytes += info.Size()
@@ -1244,7 +1255,7 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 		p.mu.Unlock()
 		cancel()
 		err := fmt.Errorf("another transfer is currently in progress")
-		signalArmed(409, err)
+		signalArmed(409, "busy", "", err)
 		return ActiveTransfer{}, err
 	}
 	dialFn := p.dialContext
@@ -1265,7 +1276,7 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 
 	p.notifyTransferActive(true, ownerID, "out")
 	p.notifyState()
-	signalArmed(0, nil)
+	signalArmed(0, "", trID, nil)
 	startTime := time.Now()
 	dlog.Infof("outbound start id=%s app=%s peer=%q (%s:%d %s) files=%d bytes=%d", trID, ownerApp, peer.Alias, peer.IP, peer.Port, peer.Protocol, len(specs), totalBytes)
 
@@ -1356,12 +1367,13 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 		if errors.Is(err, context.Canceled) || sendCtx.Err() != nil {
 			finalTr.State = "cancelled"
 			finalTr.Error = "Transfer cancelled"
+			finalTr.ErrorCode = "cancelled"
 			dlog.Infof("outbound cancelled id=%s app=%s peer=%q dur=%s", trID, ownerApp, peer.Alias, time.Since(startTime).Round(time.Millisecond))
 		} else {
 			finalTr.State = "error"
-			finalTr.Error = friendlySendError(err)
-			dlog.Errorf("outbound failed id=%s app=%s peer=%q files=%d bytes=%d dur=%s rawErr=%v friendly=%q",
-				trID, ownerApp, peer.Alias, len(specs), totalBytes, time.Since(startTime).Round(time.Millisecond), err, finalTr.Error)
+			finalTr.ErrorCode, finalTr.Error = classifySendError(err)
+			dlog.Errorf("outbound failed id=%s app=%s peer=%q files=%d bytes=%d dur=%s code=%s rawErr=%v friendly=%q",
+				trID, ownerApp, peer.Alias, len(specs), totalBytes, time.Since(startTime).Round(time.Millisecond), finalTr.ErrorCode, err, finalTr.Error)
 		}
 		clearActive()
 		if p.hooks.OnTransferDone != nil {
@@ -1382,22 +1394,46 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 	return finalTr, nil
 }
 
-func friendlySendError(err error) string {
-	s := err.Error()
-	switch {
-	case strings.Contains(s, "403") || strings.Contains(strings.ToLower(s), "forbidden"):
-		return "Declined on receiving device"
-	case strings.Contains(s, "409") || strings.Contains(strings.ToLower(s), "conflict"):
-		return "Receiving device is busy with another transfer"
-	case strings.Contains(s, "401") || strings.Contains(s, "PIN required"):
-		return "Receiving device requires a PIN"
-	case strings.Contains(s, "422"):
-		return "File verification failed on receiving device"
-	case strings.Contains(strings.ToLower(s), "cancelled"):
-		return "Transfer cancelled"
-	default:
-		return "Could not reach receiving device"
+func classifySendError(err error) (string, string) {
+	if err == nil {
+		return "", ""
 	}
+	if errors.Is(err, context.Canceled) {
+		return "cancelled", "Transfer cancelled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout", "Transfer timed out"
+	}
+	var he *lgsend.HTTPStatusError
+	if errors.As(err, &he) {
+		switch {
+		case he.StatusCode == http.StatusForbidden:
+			return "peer_declined", "Declined on receiving device"
+		case he.StatusCode == http.StatusConflict:
+			return "peer_busy", "Receiving device is busy with another transfer"
+		case he.StatusCode == http.StatusUnauthorized:
+			return "pin_required", "Receiving device requires a PIN"
+		case he.StatusCode == http.StatusUnprocessableEntity:
+			return "checksum_mismatch", "File verification failed on receiving device"
+		case he.StatusCode == http.StatusTooManyRequests:
+			return "rate_limited", "Receiving device is busy; try again shortly"
+		case he.StatusCode >= 500:
+			return "peer_error", "Receiving device could not accept the transfer"
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "fingerprint mismatch") {
+		return "tls_mismatch", "Device certificate verification failed"
+	}
+	if strings.Contains(lower, "stalled") {
+		return "timeout", "Transfer timed out"
+	}
+	return "peer_unreachable", "Could not reach receiving device"
+}
+
+func friendlySendError(err error) string {
+	_, msg := classifySendError(err)
+	return msg
 }
 
 func (p *ProtocolEngine) notifyState() {

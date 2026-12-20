@@ -11,11 +11,23 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // DaemonVersion is injected at build time from daemon/component.json via -ldflags.
 var DaemonVersion = "dev"
+
+// DaemonAPIVersion is the integer IPC wire contract version advertised on ping and state.
+const DaemonAPIVersion = 1
+
+var daemonCapabilities = []string{
+	"send_multi",
+	"receive_exclusive",
+	"trust_choice",
+	"seq_state",
+	"error_codes",
+}
 
 // ReceiveLease represents the single exclusive Receive session owned by one IPC client.
 type ReceiveLease struct {
@@ -98,6 +110,7 @@ type Daemon struct {
 
 	// IPC state
 	clients        map[*ipcClient]struct{}
+	stateSeq       atomic.Uint64
 	idleTimer      *time.Timer
 	stopped        bool
 	aliasChangedBy string
@@ -112,10 +125,12 @@ type ipcOutbound struct {
 
 type ipcClient struct {
 	id          string
+	daemon      *Daemon
 	conn        net.Conn
 	peer        PeerIdentity
 	connectedAt int64
 	sendCh      chan ipcOutbound
+	stateNotify chan struct{} // 1-slot coalesced state push trigger
 	doneCh      chan struct{}
 	closeOnce   sync.Once
 	leases      map[string]struct{} // discovery/send lease IDs held by this client
@@ -127,6 +142,9 @@ type ipcClient struct {
 // Private transfer details and pending prompts are ONLY populated for their owning client.
 type DaemonState struct {
 	Version           string           `json:"version"`
+	APIVersion        int              `json:"apiVersion"`
+	Capabilities      []string         `json:"capabilities,omitempty"`
+	Seq               uint64           `json:"seq"`
 	ProtocolVersion   string           `json:"protocolVersion"`
 	Alias             string           `json:"alias"`
 	Fingerprint       string           `json:"fingerprint"`
@@ -235,19 +253,24 @@ type IPCRequest struct {
 
 // IPCResponse is one newline-delimited JSON reply or push event sent back to a client.
 type IPCResponse struct {
-	RID      string          `json:"rid,omitempty"`
-	Type     string          `json:"type,omitempty"` // "reply", "state", "transfer_done", "receive_revoked"
-	OK       bool            `json:"ok"`
-	Status   int             `json:"status,omitempty"` // 403, 409, 400, 413 on error
-	Code     string          `json:"code,omitempty"`
-	Error    string          `json:"error,omitempty"`
-	Reason   string          `json:"reason,omitempty"`
-	Version  string          `json:"version,omitempty"`
-	State    *DaemonState    `json:"state,omitempty"`
-	Transfer *ActiveTransfer `json:"transfer,omitempty"`
-	Files    []DeliveredFile `json:"files,omitempty"`
-	Debug    *DebugSnapshot  `json:"debug,omitempty"`
-	LogText  string          `json:"logText,omitempty"`
+	RID          string          `json:"rid,omitempty"`
+	Type         string          `json:"type,omitempty"` // "reply", "state", "transfer_done", "receive_revoked"
+	OK           bool            `json:"ok"`
+	Status       int             `json:"status,omitempty"` // 403, 409, 400, 413, 429 on error
+	Code         string          `json:"code,omitempty"`
+	ErrorCode    string          `json:"errorCode,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	Reason       string          `json:"reason,omitempty"`
+	Version      string          `json:"version,omitempty"`
+	APIVersion   int             `json:"apiVersion,omitempty"`
+	Capabilities []string        `json:"capabilities,omitempty"`
+	Seq          uint64          `json:"seq,omitempty"`
+	TransferID   string          `json:"transferId,omitempty"`
+	State        *DaemonState    `json:"state,omitempty"`
+	Transfer     *ActiveTransfer `json:"transfer,omitempty"`
+	Files        []DeliveredFile `json:"files,omitempty"`
+	Debug        *DebugSnapshot  `json:"debug,omitempty"`
+	LogText      string          `json:"logText,omitempty"`
 }
 
 // NewDaemon wires together identity, settings, storage, firewall, discovery, and protocol.
@@ -307,11 +330,13 @@ func NewDaemon(iface string, port int, idleExitDur time.Duration, identity *Iden
 		},
 		OnTransferDone: func(tr ActiveTransfer, delivered []DeliveredFile) {
 			ev := IPCResponse{
-				Type:     "transfer_done",
-				OK:       tr.State == "done",
-				Error:    tr.Error,
-				Transfer: &tr,
-				Files:    delivered,
+				Type:      "transfer_done",
+				OK:        tr.State == "done",
+				Code:      tr.ErrorCode,
+				ErrorCode: tr.ErrorCode,
+				Error:     tr.Error,
+				Transfer:  &tr,
+				Files:     delivered,
 			}
 			// Strictly unicast transfer_done to the owning IPC client (never broadcast private transfer metadata).
 			if tr.ownerClientID != "" {
@@ -523,8 +548,12 @@ func (d *Daemon) SnapshotForClient(c *ipcClient) DaemonState {
 	}
 	autoAcc, trusted := d.settings.AppSnapshot(appID)
 
+	caps := append([]string(nil), daemonCapabilities...)
 	return DaemonState{
 		Version:           DaemonVersion,
+		APIVersion:        DaemonAPIVersion,
+		Capabilities:      caps,
+		Seq:               d.stateSeq.Add(1),
 		ProtocolVersion:   LocalSendProtocolVer,
 		Alias:             cfg.Alias,
 		Fingerprint:       d.identity.Fingerprint,
@@ -546,26 +575,20 @@ func (d *Daemon) SnapshotForClient(c *ipcClient) DaemonState {
 	}
 }
 
-// BroadcastState pushes each subscribed client's own projected state snapshot.
+// BroadcastState schedules a coalesced per-client state snapshot push for every subscribed client.
+// Snapshots are constructed in each client's writeLoop right before transmission so bursts never
+// drop the latest state or starve replies / transfer_done events.
 func (d *Daemon) BroadcastState() {
 	d.mu.Lock()
-	clients := make([]*ipcClient, 0, len(d.clients))
 	for c := range d.clients {
 		if c.subscribe {
-			clients = append(clients, c)
+			select {
+			case c.stateNotify <- struct{}{}:
+			default:
+			}
 		}
 	}
 	d.mu.Unlock()
-
-	for _, c := range clients {
-		st := d.SnapshotForClient(c)
-		ev := IPCResponse{Type: "state", OK: true, State: &st}
-		raw, err := json.Marshal(ev)
-		if err != nil {
-			continue
-		}
-		c.enqueueRaw(append(raw, '\n'), true)
-	}
 }
 
 func (d *Daemon) sendEventToClient(clientID string, ev IPCResponse) {
@@ -653,21 +676,52 @@ func (c *ipcClient) writeJSONAndFlush(resp IPCResponse, timeout time.Duration) {
 	}
 }
 
+func (c *ipcClient) writeRaw(raw []byte) error {
+	_ = c.conn.SetWriteDeadline(time.Now().Add(ipcWriteTimeout))
+	_, err := c.conn.Write(raw)
+	return err
+}
+
 func (c *ipcClient) writeLoop() {
 	defer c.close()
 	for {
+		// Prioritize replies, transfer_done, and receive_revoked over coalesced state pushes.
 		select {
+		case <-c.doneCh:
+			return
 		case item := <-c.sendCh:
-			_ = c.conn.SetWriteDeadline(time.Now().Add(ipcWriteTimeout))
-			_, err := c.conn.Write(item.raw)
+			err := c.writeRaw(item.raw)
 			if item.done != nil {
 				close(item.done)
 			}
 			if err != nil {
 				return
 			}
+			continue
+		default:
+		}
+
+		select {
 		case <-c.doneCh:
 			return
+		case item := <-c.sendCh:
+			err := c.writeRaw(item.raw)
+			if item.done != nil {
+				close(item.done)
+			}
+			if err != nil {
+				return
+			}
+		case <-c.stateNotify:
+			st := c.daemon.SnapshotForClient(c)
+			ev := IPCResponse{Type: "state", OK: true, Seq: st.Seq, State: &st}
+			raw, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+			if err := c.writeRaw(append(raw, '\n')); err != nil {
+				return
+			}
 		}
 	}
 }
@@ -698,10 +752,12 @@ func (d *Daemon) ServeConn(conn net.Conn, peer PeerIdentity) {
 	}
 	client := &ipcClient{
 		id:          "cli_" + randomID(6),
+		daemon:      d,
 		conn:        conn,
 		peer:        peer,
 		connectedAt: time.Now().UnixMilli(),
 		sendCh:      make(chan ipcOutbound, 32),
+		stateNotify: make(chan struct{}, 1),
 		doneCh:      make(chan struct{}),
 		leases:      map[string]struct{}{},
 		subscribe:   true,
@@ -767,35 +823,42 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 	switch req.Op {
 	case "ping":
 		st := d.SnapshotForClient(c)
-		return IPCResponse{OK: true, Version: DaemonVersion, State: &st}
+		return IPCResponse{
+			OK:           true,
+			Version:      DaemonVersion,
+			APIVersion:   DaemonAPIVersion,
+			Capabilities: append([]string(nil), daemonCapabilities...),
+			Seq:          st.Seq,
+			State:        &st,
+		}
 
 	case "state":
 		st := d.SnapshotForClient(c)
-		return IPCResponse{OK: true, State: &st}
+		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
 	case "start_discovery":
 		dur := time.Duration(clampDurationSec(req.DurationSec, DefaultDiscoverySec)) * time.Second
 		if err := d.acquireDiscoveryLease(c, "disc_"+c.id, dur); err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
+			return IPCResponse{OK: false, Status: 503, Code: "network_unavailable", Error: err.Error()}
 		}
 		st := d.SnapshotForClient(c)
-		return IPCResponse{OK: true, State: &st}
+		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
 	case "stop_discovery":
 		d.releaseDiscoveryLease(c, "disc_"+c.id)
 		st := d.SnapshotForClient(c)
-		return IPCResponse{OK: true, State: &st}
+		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
 	case "refresh_peers":
 		d.mu.Lock()
 		active := d.sharingActive
 		d.mu.Unlock()
 		if !active {
-			return IPCResponse{OK: false, Status: 400, Error: "Start discovery or receiving first to search for nearby devices"}
+			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "Start discovery or receiving first to search for nearby devices"}
 		}
 		go d.discovery.TriggerRefresh()
 		st := d.SnapshotForClient(c)
-		return IPCResponse{OK: true, State: &st}
+		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
 	case "start_receive":
 		return d.handleStartReceive(c, req)
@@ -810,18 +873,24 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 				code = "forbidden"
 			} else if status == 409 {
 				code = "busy"
+			} else if strings.Contains(strings.ToLower(err.Error()), "expired") {
+				code = "transfer_expired"
 			}
 			return IPCResponse{OK: false, Status: status, Code: code, Error: err.Error()}
 		}
 		st := d.SnapshotForClient(c)
-		return IPCResponse{OK: true, State: &st}
+		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
 	case "cancel_transfer":
 		if status, err := d.proto.CancelTransferForClient(c.id); err != nil {
-			return IPCResponse{OK: false, Status: status, Error: err.Error()}
+			code := "internal"
+			if status == 403 {
+				code = "forbidden"
+			}
+			return IPCResponse{OK: false, Status: status, Code: code, Error: err.Error()}
 		}
 		st := d.SnapshotForClient(c)
-		return IPCResponse{OK: true, State: &st}
+		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
 	case "send_file":
 		if strings.TrimSpace(req.PeerID) == "" {
@@ -892,7 +961,7 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		candidate := sanitizeAlias(*req.Alias)
 		if candidate == d.settings.Snapshot().Alias {
 			st := d.SnapshotForClient(c)
-			return IPCResponse{OK: true, State: &st}
+			return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 		}
 		if !c.allowAliasMutation(time.Now()) {
 			return IPCResponse{OK: false, Status: 429, Code: "rate_limited", Error: "too many alias changes; please wait"}
@@ -906,7 +975,7 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 			d.applyUpdatedAlias(updatedAlias)
 		}
 		st := d.SnapshotForClient(c)
-		return IPCResponse{OK: true, State: &st}
+		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
 	case "new_random_name":
 		if !c.allowAliasMutation(time.Now()) {
@@ -919,69 +988,69 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		d.recordAliasChange(c.peer.AppID, updatedAlias)
 		d.applyUpdatedAlias(updatedAlias)
 		st := d.SnapshotForClient(c)
-		return IPCResponse{OK: true, State: &st}
+		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
 	case "set_auto_accept":
 		if req.AutoAccept == nil {
-			return IPCResponse{OK: false, Status: 400, Error: "missing autoAcceptTrusted"}
+			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "missing autoAcceptTrusted"}
 		}
 		if err := d.settings.SetAppAutoAccept(c.peer.AppID, *req.AutoAccept); err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
+			return IPCResponse{OK: false, Status: 500, Code: "internal", Error: err.Error()}
 		}
 		d.BroadcastState()
 		st := d.SnapshotForClient(c)
-		return IPCResponse{OK: true, State: &st}
+		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
 	case "forget_trusted":
 		if err := d.settings.ForgetDeviceForApp(c.peer.AppID, req.Fingerprint); err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
+			return IPCResponse{OK: false, Status: 500, Code: "internal", Error: err.Error()}
 		}
 		d.BroadcastState()
 		st := d.SnapshotForClient(c)
-		return IPCResponse{OK: true, State: &st}
+		return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 
 	case "debug_status":
 		if !isDebugAuthorized(c.peer) {
-			return IPCResponse{OK: false, Status: 403, Error: "Diagnostics access is restricted to MGU LocalSend"}
+			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: "Diagnostics access is restricted to MGU LocalSend"}
 		}
 		dbg := d.buildDebugSnapshot()
 		return IPCResponse{OK: true, Debug: &dbg}
 
 	case "debug_force_reset":
 		if !isDebugAuthorized(c.peer) {
-			return IPCResponse{OK: false, Status: 403, Error: "Diagnostics access is restricted to MGU LocalSend"}
+			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: "Diagnostics access is restricted to MGU LocalSend"}
 		}
 		dlog.Warnf("debug_force_reset invoked by app=%s uid=%d", c.peer.AppID, c.peer.UID)
 		d.forceResetAllSessions(c.id)
 		dbg := d.buildDebugSnapshot()
 		st := d.SnapshotForClient(c)
-		return IPCResponse{OK: true, Debug: &dbg, State: &st}
+		return IPCResponse{OK: true, Seq: st.Seq, Debug: &dbg, State: &st}
 
 	case "set_debug_log":
 		if !isDebugAuthorized(c.peer) {
-			return IPCResponse{OK: false, Status: 403, Error: "Diagnostics access is restricted to MGU LocalSend"}
+			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: "Diagnostics access is restricted to MGU LocalSend"}
 		}
 		if req.DebugLog == nil {
-			return IPCResponse{OK: false, Status: 400, Error: "missing debugLog"}
+			return IPCResponse{OK: false, Status: 400, Code: "invalid_request", Error: "missing debugLog"}
 		}
 		if err := d.settings.SetDebugLog(*req.DebugLog); err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
+			return IPCResponse{OK: false, Status: 500, Code: "internal", Error: err.Error()}
 		}
 		dlog.SetVerbose(*req.DebugLog)
 		dlog.Infof("diagnostic logging set to %v by app=%s", *req.DebugLog, c.peer.AppID)
 		d.BroadcastState()
 		dbg := d.buildDebugSnapshot()
 		st := d.SnapshotForClient(c)
-		return IPCResponse{OK: true, Debug: &dbg, State: &st}
+		return IPCResponse{OK: true, Seq: st.Seq, Debug: &dbg, State: &st}
 
 	case "debug_get_log":
 		if !isDebugAuthorized(c.peer) {
-			return IPCResponse{OK: false, Status: 403, Error: "Diagnostics access is restricted to MGU LocalSend"}
+			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: "Diagnostics access is restricted to MGU LocalSend"}
 		}
 		return IPCResponse{OK: true, LogText: dlog.ReadTail(daemonLogDefaultTailB)}
 
 	default:
-		return IPCResponse{OK: false, Status: 400, Error: "unknown operation: " + req.Op}
+		return IPCResponse{OK: false, Status: 400, Code: "unknown_op", Error: "unknown operation: " + req.Op}
 	}
 }
 
@@ -1030,7 +1099,7 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 
 	appDataDir, cleanSub, err := d.resolver.ValidateReceiveDir(c.peer, req.DestSubdir)
 	if err != nil {
-		return IPCResponse{OK: false, Status: 403, Error: err.Error()}
+		return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: err.Error()}
 	}
 
 	dur := time.Duration(clampDurationSec(req.DurationSec, DefaultReceiveSec)) * time.Second
@@ -1043,7 +1112,7 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 	leaseID := "rcv_" + randomID(6)
 
 	if err := d.ensureNetworkUpPinned(); err != nil {
-		return IPCResponse{OK: false, Error: err.Error()}
+		return IPCResponse{OK: false, Status: 503, Code: "network_unavailable", Error: err.Error()}
 	}
 
 	d.mu.Lock()
@@ -1052,7 +1121,7 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 		d.netPinCount--
 		d.mu.Unlock()
 		d.maybeStopNetwork()
-		return IPCResponse{OK: false, Error: "daemon is shutting down"}
+		return IPCResponse{OK: false, Status: 503, Code: "network_unavailable", Error: "daemon is shutting down"}
 	}
 	if (d.transferActive && d.transferOwnerID != c.id) || d.proto.HasPendingForOther(c.id) {
 		d.netPinCount--
@@ -1105,7 +1174,7 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 	d.BroadcastState()
 
 	st := d.SnapshotForClient(c)
-	return IPCResponse{OK: true, State: &st}
+	return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 }
 
 func (d *Daemon) armDrainFallbackLocked(rl *ReceiveLease) {
@@ -1185,7 +1254,7 @@ func (d *Daemon) handleStopReceive(c *ipcClient, ifIdle bool) IPCResponse {
 	d.BroadcastState()
 
 	st := d.SnapshotForClient(c)
-	return IPCResponse{OK: true, State: &st}
+	return IPCResponse{OK: true, Seq: st.Seq, State: &st}
 }
 
 func (d *Daemon) onReceiveLeaseExpired(leaseID string) {
@@ -1265,15 +1334,20 @@ func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCRe
 			leaseDur = 600 * time.Second
 		}
 		if err := d.acquireDiscoveryLease(c, sendLeaseID, leaseDur); err != nil {
-			return IPCResponse{OK: false, Error: err.Error()}
+			return IPCResponse{OK: false, Status: 503, Code: "network_unavailable", Error: err.Error()}
 		}
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, ok := d.discovery.GetPeer(peerID); ok {
-				break
-			}
-			time.Sleep(150 * time.Millisecond)
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if c != nil {
+			go func() {
+				select {
+				case <-c.doneCh:
+					waitCancel()
+				case <-waitCtx.Done():
+				}
+			}()
 		}
+		_, _ = d.discovery.WaitForPeer(waitCtx, peerID)
+		waitCancel()
 	}
 
 	peer, ok := d.discovery.GetPeer(peerID)
@@ -1307,12 +1381,17 @@ func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCRe
 		_, _ = d.proto.sendFilesInternal(context.Background(), peer, specs, ownerID, ownerApp, armedCh)
 	}()
 
-	if res := <-armedCh; res.err != nil {
-		return IPCResponse{OK: false, Status: res.status, Error: res.err.Error()}
+	res := <-armedCh
+	if res.err != nil {
+		code := res.code
+		if code == "" {
+			code = "internal"
+		}
+		return IPCResponse{OK: false, Status: res.status, Code: code, Error: res.err.Error()}
 	}
 
 	st := d.SnapshotForClient(c)
-	return IPCResponse{OK: true, State: &st}
+	return IPCResponse{OK: true, Seq: st.Seq, TransferID: res.transferID, State: &st}
 }
 
 // --- Strictly On-Demand Discovery & Receive Session Lifecycle ---

@@ -26,6 +26,7 @@ import (
 	"unicode/utf8"
 
 	lgmodel "github.com/bethropolis/localgo/pkg/model"
+	lgsend "github.com/bethropolis/localgo/pkg/send"
 )
 
 func TestIdentityAndRandomAlias(t *testing.T) {
@@ -2141,24 +2142,25 @@ func TestStalledIPCClientDoesNotBlockDaemon(t *testing.T) {
 		t.Fatalf("stalled client did not register")
 	}
 
-	// Flood >40 state broadcasts to saturate the 32-slot sendCh while writeLoop blocks on net.Pipe().
+	// Flood 48 state broadcasts (coalesced cleanly via 1-slot stateNotify) plus >32 non-droppable
+	// events to saturate sendCh while writeLoop blocks on net.Pipe().
 	for i := 0; i < 48; i++ {
 		d.BroadcastState()
 	}
-
-	// Sending a non-droppable transfer_done must return promptly (not deadlock) and evict the stalled client.
 	start := time.Now()
-	d.sendEventToClient(stalledID, IPCResponse{
-		Type: "transfer_done",
-		OK:   true,
-		Transfer: &ActiveTransfer{
-			TransferID: "tr_stalled_test",
-			Direction:  "in",
-			State:      "done",
-		},
-	})
+	for i := 0; i < 36; i++ {
+		d.sendEventToClient(stalledID, IPCResponse{
+			Type: "transfer_done",
+			OK:   true,
+			Transfer: &ActiveTransfer{
+				TransferID: fmt.Sprintf("tr_stalled_%d", i),
+				Direction:  "in",
+				State:      "done",
+			},
+		})
+	}
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
-		t.Fatalf("non-droppable send to stalled client took too long: %s", elapsed)
+		t.Fatalf("non-droppable sends to stalled client took too long: %s", elapsed)
 	}
 
 	// ServeConn must exit cleanly once enqueueRaw closes the stalled client.
@@ -2703,6 +2705,95 @@ func TestC12InputValidationMimeAndR10DisabledRoutes(t *testing.T) {
 		if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusMethodNotAllowed {
 			t.Fatalf("expected %s %s disabled (403/404/405), got %d", rt.method, rt.path, resp.StatusCode)
 		}
+	}
+}
+
+func TestIPCContractMetadataSeqErrorCodesAndEventWait(t *testing.T) {
+	// 1. classifySendError maps typed *lgsend.HTTPStatusError via errors.As.
+	errCases := []struct {
+		err      error
+		wantCode string
+	}{
+		{&lgsend.HTTPStatusError{Stage: "prepare", StatusCode: 403, StatusText: "Forbidden"}, "peer_declined"},
+		{&lgsend.HTTPStatusError{Stage: "prepare", StatusCode: 409, StatusText: "Conflict"}, "peer_busy"},
+		{&lgsend.HTTPStatusError{Stage: "prepare", StatusCode: 401, StatusText: "Unauthorized", Detail: "PIN required"}, "pin_required"},
+		{&lgsend.HTTPStatusError{Stage: "upload", StatusCode: 422, StatusText: "422 Unprocessable Entity"}, "checksum_mismatch"},
+		{&lgsend.HTTPStatusError{Stage: "upload", StatusCode: 500, StatusText: "500 Internal Server Error"}, "peer_error"},
+		{context.Canceled, "cancelled"},
+		{context.DeadlineExceeded, "timeout"},
+	}
+	for _, tc := range errCases {
+		gotCode, gotMsg := classifySendError(tc.err)
+		if gotCode != tc.wantCode || gotMsg == "" {
+			t.Fatalf("classifySendError(%v) = (%q, %q), want code %q", tc.err, gotCode, gotMsg, tc.wantCode)
+		}
+	}
+
+	// 2. ping & state advertise apiVersion, capabilities, and monotonic seq; unknown op has error code.
+	mn := newMemNet()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	dA, cleanA := startTestDaemon(t, dirA, &spyFirewall{}, mn, 54641, 0, nil)
+	defer cleanA()
+	dB, cleanB := startTestDaemon(t, dirB, &spyFirewall{}, mn, 54642, 0, nil)
+	defer cleanB()
+
+	evsA := make(chan IPCResponse, 32)
+	connA := newTestRPCClientWithEvents(t, dA, PeerIdentity{UID: 12301, GID: 12301, AppID: "sender_app"}, evsA)
+	defer connA.Close()
+	connB := newTestRPCClientAs(t, dB, PeerIdentity{UID: 12305, GID: 12305, AppID: "localsend"})
+	defer connB.Close()
+
+	ping := connA.call(t, IPCRequest{Op: "ping"})
+	if !ping.OK || ping.APIVersion != DaemonAPIVersion || len(ping.Capabilities) == 0 || ping.State == nil || ping.State.Seq == 0 {
+		t.Fatalf("ping missing IPC contract metadata: %+v (state=%+v)", ping, ping.State)
+	}
+	st2 := connA.call(t, IPCRequest{Op: "state"})
+	if !st2.OK || st2.State == nil || st2.State.Seq <= ping.State.Seq {
+		t.Fatalf("expected strictly increasing state seq: ping=%d state=%d", ping.State.Seq, st2.State.Seq)
+	}
+	unk := connA.call(t, IPCRequest{Op: "no_such_op"})
+	if unk.OK || unk.Code != "unknown_op" {
+		t.Fatalf("expected unknown_op code, got %+v", unk)
+	}
+
+	// 3. send_file reply carries transferId matching transfer_done.transfer.transferId + errorCode on decline.
+	_ = connA.call(t, IPCRequest{Op: "start_discovery", DurationSec: 60})
+	_ = connB.call(t, IPCRequest{Op: "start_discovery", DurationSec: 60})
+	if err := dA.discovery.ProbePeer("https", "127.0.0.1", 54642); err != nil {
+		t.Fatalf("ProbePeer: %v", err)
+	}
+	peerID := dA.discovery.Peers()[0].ID
+	sample := filepath.Join(dirA, "oap", "oap_12301", "data", "meta.txt")
+	_ = os.WriteFile(sample, []byte("hello"), 0o640)
+	drainEvents(evsA)
+	sendResp := connA.call(t, IPCRequest{Op: "send_file", PeerID: peerID, Path: sample})
+	if !sendResp.OK || sendResp.TransferID == "" {
+		t.Fatalf("expected transferId in send_file reply, got %+v", sendResp)
+	}
+	doneEv := waitTransferDoneEvent(t, evsA)
+	if doneEv.Transfer == nil || doneEv.Transfer.TransferID != sendResp.TransferID || doneEv.ErrorCode != "peer_declined" {
+		t.Fatalf("expected matching transferId %q and errorCode peer_declined, got %+v (tr=%+v)", sendResp.TransferID, doneEv, doneEv.Transfer)
+	}
+
+	// 4. Event-driven Discovery.WaitForPeer wakes promptly when peer arrives.
+	targetFP := strings.Repeat("EF", 32)
+	waitStart := time.Now()
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		dA.discovery.RecordDevice(&lgmodel.Device{
+			IP:          "172.16.222.199",
+			Port:        53317,
+			Protocol:    lgmodel.ProtocolTypeHTTPS,
+			Alias:       "Fast Peer",
+			Fingerprint: targetFP,
+		})
+	}()
+	wCtx, wCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer wCancel()
+	gotPeer, found := dA.discovery.WaitForPeer(wCtx, targetFP)
+	if !found || gotPeer.ID != targetFP || time.Since(waitStart) > 500*time.Millisecond {
+		t.Fatalf("WaitForPeer failed or was slow: found=%v peer=%+v dur=%s", found, gotPeer, time.Since(waitStart))
 	}
 }
 
