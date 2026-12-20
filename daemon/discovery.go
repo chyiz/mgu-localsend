@@ -102,21 +102,23 @@ func (d *Discovery) SetDeviceModel(model string) {
 	}
 }
 
-func (d *Discovery) currentDeviceModel() string {
+func (d *Discovery) currentAdvertised() (string, int) {
 	d.mu.RLock()
 	m := d.deviceModel
+	port := d.port
 	d.mu.RUnlock()
 	if m == "" {
-		return "BMW iDrive"
+		m = "BMW iDrive"
 	}
-	return m
+	return m, port
 }
 
 func (d *Discovery) buildMulticastDto(announce bool) lgmodel.MulticastDto {
-	return d.buildMulticastDtoWithModel(announce, d.currentDeviceModel())
+	m, port := d.currentAdvertised()
+	return d.buildMulticastDtoWithModel(announce, m, port)
 }
 
-func (d *Discovery) buildMulticastDtoWithModel(announce bool, modelName string) lgmodel.MulticastDto {
+func (d *Discovery) buildMulticastDtoWithModel(announce bool, modelName string, port int) lgmodel.MulticastDto {
 	cfg := d.settings.Snapshot()
 	if modelName == "" {
 		modelName = "BMW iDrive"
@@ -127,7 +129,7 @@ func (d *Discovery) buildMulticastDtoWithModel(announce bool, modelName string) 
 		DeviceModel: &modelName,
 		DeviceType:  lgmodel.DeviceTypeHeadless,
 		Fingerprint: strings.ToLower(d.identity.Fingerprint),
-		Port:        d.port,
+		Port:        port,
 		Protocol:    lgmodel.ProtocolTypeHTTPS,
 		Download:    false,
 		Announce:    announce,
@@ -135,10 +137,11 @@ func (d *Discovery) buildMulticastDtoWithModel(announce bool, modelName string) 
 }
 
 func (d *Discovery) buildRegisterDto() lgmodel.RegisterDto {
-	return d.buildRegisterDtoWithModel(d.currentDeviceModel())
+	m, port := d.currentAdvertised()
+	return d.buildRegisterDtoWithModel(m, port)
 }
 
-func (d *Discovery) buildRegisterDtoWithModel(modelName string) lgmodel.RegisterDto {
+func (d *Discovery) buildRegisterDtoWithModel(modelName string, port int) lgmodel.RegisterDto {
 	cfg := d.settings.Snapshot()
 	if modelName == "" {
 		modelName = "BMW iDrive"
@@ -149,7 +152,7 @@ func (d *Discovery) buildRegisterDtoWithModel(modelName string) lgmodel.Register
 		DeviceModel: &modelName,
 		DeviceType:  lgmodel.DeviceTypeHeadless,
 		Fingerprint: strings.ToLower(d.identity.Fingerprint),
-		Port:        d.port,
+		Port:        port,
 		Protocol:    lgmodel.ProtocolTypeHTTPS,
 		Download:    false,
 	}
@@ -157,11 +160,14 @@ func (d *Discovery) buildRegisterDtoWithModel(modelName string) lgmodel.Register
 
 // Start opens localgo UDP multicast (pinned to wlan_bridge via IP_MULTICAST_IF)
 // and begins initial announcement + /proc/net/arp neighbor probing.
-func (d *Discovery) Start(localIP net.IP) error {
+func (d *Discovery) Start(localIP net.IP, port int) error {
 	d.mu.Lock()
 	if d.running {
 		d.mu.Unlock()
 		return nil
+	}
+	if port > 0 {
+		d.port = port
 	}
 	d.localIP = localIP
 	d.peers = map[string]PeerInfo{}
@@ -178,7 +184,7 @@ func (d *Discovery) Start(localIP net.IP) error {
 		RequestTimeout: 2500 * time.Millisecond,
 		DialContext:    d.dialContext,
 	}
-	httpDisc := lgdisc.NewHTTPDiscovery(httpCfg, d.buildRegisterDtoWithModel(d.deviceModel), nil, logger)
+	httpDisc := lgdisc.NewHTTPDiscovery(httpCfg, d.buildRegisterDtoWithModel(d.deviceModel, d.port), nil, logger)
 	d.httpDisc = httpDisc
 
 	mcCfg := lgdisc.DefaultMulticastConfig()
@@ -187,7 +193,7 @@ func (d *Discovery) Start(localIP net.IP) error {
 	if d.iface != "" && net.ParseIP(d.iface) == nil {
 		mcCfg.InterfaceName = d.iface
 	}
-	mc := lgdisc.NewMulticastDiscovery(mcCfg, d.buildMulticastDtoWithModel(false, d.deviceModel), logger)
+	mc := lgdisc.NewMulticastDiscovery(mcCfg, d.buildMulticastDtoWithModel(false, d.deviceModel, d.port), logger)
 	mc.SetHTTPDiscoverer(httpDisc)
 	mc.AddDeviceHandler(func(dev *lgmodel.Device) {
 		d.RecordDevice(dev)

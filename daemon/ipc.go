@@ -49,6 +49,15 @@ func stopReceiveLeaseTimers(rl *ReceiveLease) {
 	}
 }
 
+type netState uint8
+
+const (
+	netDown netState = iota
+	netStarting
+	netUp
+	netStopping
+)
+
 // Daemon coordinates on-demand LocalSend sessions, firewall rules, per-app receive leases, and Unix socket IPC.
 type Daemon struct {
 	mu          sync.Mutex
@@ -68,6 +77,12 @@ type Daemon struct {
 
 	// Session state (strictly on-demand; off by default)
 	sharingActive      bool
+	netState           netState
+	netCond            *sync.Cond
+	netStartGen        uint64
+	netErr             error
+	netPinCount        int
+	fwWatchStop        chan struct{}
 	transferActive     bool
 	transferOwnerID    string
 	transferDir        string
@@ -245,6 +260,7 @@ func NewDaemon(iface string, port int, idleExitDur time.Duration, identity *Iden
 		discoveryLeases: map[string]*time.Timer{},
 		clients:         map[*ipcClient]struct{}{},
 	}
+	d.netCond = sync.NewCond(&d.mu)
 
 	d.proto = NewProtocolEngine(identity, settings, storage, ProtocolHooks{
 		ResolveReceivePolicy: func() *ReceivePolicy {
@@ -407,9 +423,7 @@ func (d *Daemon) Shutdown() {
 		d.idleTimer.Stop()
 		d.idleTimer = nil
 	}
-	if d.receiveLease != nil && d.receiveLease.timer != nil {
-		d.receiveLease.timer.Stop()
-	}
+	stopReceiveLeaseTimers(d.receiveLease)
 	d.receiveLease = nil
 	for _, t := range d.discoveryLeases {
 		if t != nil {
@@ -422,9 +436,10 @@ func (d *Daemon) Shutdown() {
 		clients = append(clients, c)
 	}
 	d.clients = map[*ipcClient]struct{}{}
+	d.netCond.Broadcast()
 	d.mu.Unlock()
 
-	d.stopSessionLockedOuter()
+	d.stopSession(true)
 	for _, c := range clients {
 		c.close()
 	}
@@ -1019,15 +1034,23 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 	exts := normalizeExtensions(req.AcceptExtensions)
 	leaseID := "rcv_" + randomID(6)
 
+	if err := d.ensureNetworkUpPinned(); err != nil {
+		return IPCResponse{OK: false, Error: err.Error()}
+	}
+
 	d.mu.Lock()
 	// Check atomically under d.mu whether another client currently has an active transfer.
-	if d.transferActive && d.transferOwnerID != c.id {
+	if d.stopped {
+		d.netPinCount--
 		d.mu.Unlock()
-		return IPCResponse{OK: false, Status: 409, Error: "Another transfer is currently in progress"}
+		d.maybeStopNetwork()
+		return IPCResponse{OK: false, Error: "daemon is shutting down"}
 	}
-	if err := d.ensureNetworkUpLocked(); err != nil {
+	if d.transferActive && d.transferOwnerID != c.id {
+		d.netPinCount--
 		d.mu.Unlock()
-		return IPCResponse{OK: false, Error: err.Error()}
+		d.maybeStopNetwork()
+		return IPCResponse{OK: false, Status: 409, Error: "Another transfer is currently in progress"}
 	}
 
 	revokedClientID := ""
@@ -1056,6 +1079,7 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 		d.onReceiveLeaseExpired(leaseID)
 	})
 	d.receiveLease = lease
+	d.netPinCount--
 	deviceModel := d.desiredDeviceModelLocked()
 	d.mu.Unlock()
 
@@ -1283,10 +1307,15 @@ func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCRe
 // --- Strictly On-Demand Discovery & Receive Session Lifecycle ---
 
 func (d *Daemon) acquireDiscoveryLease(c *ipcClient, leaseID string, maxDur time.Duration) error {
-	d.mu.Lock()
-	if err := d.ensureNetworkUpLocked(); err != nil {
-		d.mu.Unlock()
+	if err := d.ensureNetworkUpPinned(); err != nil {
 		return err
+	}
+	d.mu.Lock()
+	if d.stopped {
+		d.netPinCount--
+		d.mu.Unlock()
+		d.maybeStopNetwork()
+		return fmt.Errorf("daemon is shutting down")
 	}
 	if prev := d.discoveryLeases[leaseID]; prev != nil {
 		prev.Stop()
@@ -1297,6 +1326,7 @@ func (d *Daemon) acquireDiscoveryLease(c *ipcClient, leaseID string, maxDur time
 	if c != nil {
 		c.leases[leaseID] = struct{}{}
 	}
+	d.netPinCount--
 	d.mu.Unlock()
 
 	d.BroadcastState()
@@ -1349,10 +1379,10 @@ func (d *Daemon) onClientDisconnect(c *ipcClient) {
 
 func (d *Daemon) maybeStopNetwork() {
 	d.mu.Lock()
-	shouldStop := !d.stopped && d.sharingActive && d.receiveLease == nil && len(d.discoveryLeases) == 0 && !d.transferActive
+	shouldStop := !d.stopped && d.netState == netUp && d.receiveLease == nil && len(d.discoveryLeases) == 0 && !d.transferActive && d.netPinCount == 0
 	d.mu.Unlock()
 	if shouldStop {
-		d.stopSessionLockedOuter()
+		d.stopSession(false)
 	}
 }
 
@@ -1479,93 +1509,185 @@ func (d *Daemon) forceResetAllSessions(callerClientID string) {
 	}
 	d.proto.UpdateDeviceModel("BMW iDrive")
 	d.discovery.SetDeviceModel("BMW iDrive")
-	d.stopSessionLockedOuter()
+	d.stopSession(true)
 }
 
-func (d *Daemon) ensureNetworkUpLocked() error {
-	if d.sharingActive {
-		return nil
+// ensureNetworkUpPinned brings the LocalSend network stack up outside d.mu using singleflight
+// coordination, and leaves d.netPinCount incremented by 1 on success so maybeStopNetwork cannot
+// tear down the network before the caller installs its lease under d.mu.
+func (d *Daemon) ensureNetworkUpPinned() error {
+	d.mu.Lock()
+	for {
+		if d.stopped {
+			d.mu.Unlock()
+			return fmt.Errorf("daemon is shutting down")
+		}
+		switch d.netState {
+		case netUp:
+			d.netPinCount++
+			d.mu.Unlock()
+			return nil
+		case netStarting:
+			gen := d.netStartGen
+			d.netCond.Wait()
+			if d.netStartGen == gen && d.netState == netDown && d.netErr != nil {
+				err := d.netErr
+				d.mu.Unlock()
+				return err
+			}
+		case netStopping:
+			d.netCond.Wait()
+		case netDown:
+			d.netState = netStarting
+			d.netStartGen++
+			d.netErr = nil
+			iface := d.iface
+			port := d.port
+			listenFn := d.listenTCPFn
+			d.mu.Unlock()
+
+			localIP, actualPort, err := d.startNetworkStack(iface, port, listenFn)
+
+			d.mu.Lock()
+			if err != nil {
+				d.netState = netDown
+				d.sharingActive = false
+				d.netErr = err
+				d.netCond.Broadcast()
+				d.mu.Unlock()
+				return err
+			}
+			if d.stopped {
+				d.netState = netStopping
+				d.sharingActive = false
+				d.mu.Unlock()
+				d.teardownNetworkStack(nil)
+				d.mu.Lock()
+				d.netState = netDown
+				d.netCond.Broadcast()
+				d.mu.Unlock()
+				return fmt.Errorf("daemon is shutting down")
+			}
+			stopCh := make(chan struct{})
+			d.actualPort = actualPort
+			d.localIP = localIP.String()
+			d.fwWatchStop = stopCh
+			d.sharingActive = true
+			d.netState = netUp
+			d.netPinCount++
+			d.netCond.Broadcast()
+			d.mu.Unlock()
+
+			dlog.Infof("sharing network up on %s:%d (iface=%s)", localIP.String(), actualPort, iface)
+			go d.firewallWatchLoop(stopCh)
+			return nil
+		}
 	}
-	localIP, err := resolveInterfaceIPv4(d.iface)
+}
+
+func (d *Daemon) startNetworkStack(iface string, port int, listenFn func(bindIP net.IP, port int) (net.Listener, int, error)) (net.IP, int, error) {
+	localIP, err := resolveInterfaceIPv4(iface)
 	if err != nil {
-		return fmt.Errorf("Connect your phone to CarPlay or car Wi-Fi first")
+		return nil, 0, fmt.Errorf("Connect your phone to CarPlay or car Wi-Fi first")
 	}
 	if err := d.firewall.Enable(); err != nil {
 		dlog.Warnf("firewall enable warning: %v", err)
 	}
 	var actualPort int
-	if d.listenTCPFn != nil {
-		ln, pnum, lerr := d.listenTCPFn(localIP, d.port)
+	if listenFn != nil {
+		ln, pnum, lerr := listenFn(localIP, port)
 		if lerr != nil {
 			_ = d.firewall.Disable()
-			return fmt.Errorf("could not start sharing: %w", lerr)
+			return nil, 0, fmt.Errorf("could not start sharing: %w", lerr)
 		}
 		if err := d.proto.StartServerOnListener(ln); err != nil {
 			_ = ln.Close()
 			_ = d.firewall.Disable()
-			return fmt.Errorf("could not start sharing: %w", err)
+			return nil, 0, fmt.Errorf("could not start sharing: %w", err)
 		}
 		actualPort = pnum
 	} else {
 		var serr error
-		actualPort, serr = d.proto.StartServer(localIP, d.port)
+		actualPort, serr = d.proto.StartServer(localIP, port)
 		if serr != nil {
 			_ = d.firewall.Disable()
-			return fmt.Errorf("could not start sharing: %w", serr)
+			return nil, 0, fmt.Errorf("could not start sharing: %w", serr)
 		}
 	}
-	d.actualPort = actualPort
-	d.localIP = localIP.String()
-	d.discovery.port = actualPort
-	if err := d.discovery.Start(localIP); err != nil {
+	if err := d.discovery.Start(localIP, actualPort); err != nil {
 		d.proto.StopServer()
 		_ = d.firewall.Disable()
-		return fmt.Errorf("could not start discovery: %w", err)
+		return nil, 0, fmt.Errorf("could not start discovery: %w", err)
 	}
-	d.sharingActive = true
-	dlog.Infof("sharing network up on %s:%d (iface=%s)", d.localIP, d.actualPort, d.iface)
-	go d.firewallWatchLoop()
-	return nil
+	return localIP, actualPort, nil
 }
 
-func (d *Daemon) firewallWatchLoop() {
+func (d *Daemon) teardownNetworkStack(fwStop chan struct{}) {
+	if fwStop != nil {
+		close(fwStop)
+	}
+	d.discovery.Stop()
+	d.proto.StopServer()
+	if err := d.firewall.Disable(); err != nil {
+		dlog.Warnf("firewall disable warning: %v", err)
+	}
+}
+
+func (d *Daemon) firewallWatchLoop(stopCh <-chan struct{}) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		d.mu.Lock()
-		active := d.sharingActive
-		stopped := d.stopped
-		d.mu.Unlock()
-
-		if !active || stopped {
+	for {
+		select {
+		case <-stopCh:
 			return
-		}
-		if err := d.firewall.Ensure(); err != nil {
-			dlog.Warnf("firewall ensure warning: %v", err)
+		case <-ticker.C:
+			d.mu.Lock()
+			active := d.sharingActive && !d.stopped
+			d.mu.Unlock()
+			if !active {
+				return
+			}
+			if err := d.firewall.Ensure(); err != nil {
+				dlog.Warnf("firewall ensure warning: %v", err)
+			}
 		}
 	}
 }
 
-func (d *Daemon) stopSessionLockedOuter() {
+func (d *Daemon) stopSession(force bool) {
 	d.mu.Lock()
-	wasActive := d.sharingActive
+	for d.netState == netStarting || d.netState == netStopping {
+		d.netCond.Wait()
+	}
+	if d.netState != netUp {
+		d.mu.Unlock()
+		d.resetIdleTimer()
+		return
+	}
+	if !force && (d.receiveLease != nil || len(d.discoveryLeases) > 0 || d.transferActive || d.netPinCount > 0) {
+		d.mu.Unlock()
+		return
+	}
+	d.netState = netStopping
 	d.sharingActive = false
 	d.transferActive = false
 	d.transferOwnerID = ""
 	d.transferDir = ""
 	d.localIP = ""
+	fwStop := d.fwWatchStop
+	d.fwWatchStop = nil
 	d.mu.Unlock()
 
-	if wasActive {
-		d.discovery.Stop()
-		d.proto.StopServer()
-		if err := d.firewall.Disable(); err != nil {
-			dlog.Warnf("firewall disable warning: %v", err)
-		}
-		dlog.Infof("sharing network stopped")
-		d.BroadcastState()
-	}
+	d.teardownNetworkStack(fwStop)
+	dlog.Infof("sharing network stopped")
+
+	d.mu.Lock()
+	d.netState = netDown
+	d.netCond.Broadcast()
+	d.mu.Unlock()
+
+	d.BroadcastState()
 	d.resetIdleTimer()
 }
 
