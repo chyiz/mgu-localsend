@@ -151,8 +151,8 @@ func (r *PeerResolver) AppDataDir(uid int) string {
 //     - Under `/tmp` or `/dev/shm` ONLY when owned by `peer.UID`.
 //     - Under USB root (`/media/<label>/...`) when `allowUSB` is true.
 //     - Under SharedRoots (default `/var/opt/hdshare`, `/mnt/share`) ONLY when the calling peer's
-//       kernel UID/GID/supplementary groups hold POSIX DAC/ACL traverse (+x) on every ancestor
-//       directory and read (+r) on the file (zero-copy sharing without privilege escalation).
+//     kernel UID/GID/supplementary groups hold POSIX DAC/ACL traverse (+x) on every ancestor
+//     directory and read (+r) on the file (zero-copy sharing without privilege escalation).
 func (r *PeerResolver) ValidateReadableFile(peer PeerIdentity, requestedPath string, allowUSB bool) (string, os.FileInfo, error) {
 	if strings.TrimSpace(requestedPath) == "" {
 		return "", nil, fmt.Errorf("empty file path")

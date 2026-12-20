@@ -132,15 +132,15 @@ type DebugClientInfo struct {
 
 // DebugSnapshot is returned ONLY to the standalone localsend app (or root) via debug_status.
 type DebugSnapshot struct {
-	SharingActive      bool               `json:"sharingActive"`
-	DebugLog           bool               `json:"debugLog"`
-	LocalIP            string             `json:"localIp,omitempty"`
-	Port               int                `json:"port"`
-	PeerCount          int                `json:"peerCount"`
-	DiscoveryLeaseCnt  int                `json:"discoveryLeaseCount"`
-	ReceiveLease       *DebugReceiveInfo  `json:"receiveLease,omitempty"`
-	ActiveTransfer     *DebugTransferInfo `json:"activeTransfer,omitempty"`
-	ConnectedClients   []DebugClientInfo  `json:"connectedClients"`
+	SharingActive     bool               `json:"sharingActive"`
+	DebugLog          bool               `json:"debugLog"`
+	LocalIP           string             `json:"localIp,omitempty"`
+	Port              int                `json:"port"`
+	PeerCount         int                `json:"peerCount"`
+	DiscoveryLeaseCnt int                `json:"discoveryLeaseCount"`
+	ReceiveLease      *DebugReceiveInfo  `json:"receiveLease,omitempty"`
+	ActiveTransfer    *DebugTransferInfo `json:"activeTransfer,omitempty"`
+	ConnectedClients  []DebugClientInfo  `json:"connectedClients"`
 }
 
 // IPCFileSpec describes one file entry in a multi-file send_multiple_files request.
