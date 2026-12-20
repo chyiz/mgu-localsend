@@ -15,5 +15,14 @@ Restart=on-failure
 RestartSec=3
 # Never delay BMW head unit sleep/shutdown (systemd default is 90s).
 TimeoutStopSec=3
+# Least-privilege systemd sandboxing (verified on BMW MGU systemd 237 / Linux 4.14).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/opt/mgu-localsend /var/opt/public/oap
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 StandardOutput=journal
 StandardError=journal
