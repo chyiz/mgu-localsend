@@ -119,6 +119,8 @@ type inboundBatch struct {
 	senderFP      string
 	filesTotal    int
 	filesDone     int
+	failedFiles   int
+	lastErr       string
 	bytesTotal    int64
 	fileBytes     map[string]int64
 	delivered     []DeliveredFile
@@ -216,6 +218,8 @@ func (p *ProtocolEngine) onInboundStalled(transferID string) {
 		p.mu.Unlock()
 		return
 	}
+	srv := p.server
+	delivered := append([]DeliveredFile(nil), p.inbound.delivered...)
 	p.stopInboundStallTimerLocked()
 	var stalledTr ActiveTransfer
 	if p.activeTr != nil {
@@ -239,10 +243,13 @@ func (p *ProtocolEngine) onInboundStalled(transferID string) {
 	p.mu.Unlock()
 
 	dlog.Warnf("inbound transfer stalled id=%s app=%s peer=%q files=%d/%d", transferID, stalledTr.ownerApp, stalledTr.PeerAlias, stalledTr.FilesDone, stalledTr.FilesTotal)
+	if srv != nil {
+		srv.CancelSession(transferID)
+	}
 	p.storage.CleanIncomingTmp()
 	p.notifyTransferActive(false, "", "")
 	if p.hooks.OnTransferDone != nil {
-		p.hooks.OnTransferDone(stalledTr, nil)
+		p.hooks.OnTransferDone(stalledTr, delivered)
 	} else {
 		p.notifyState()
 	}
@@ -491,11 +498,15 @@ func (p *ProtocolEngine) AbortClientTransfers(clientID string) {
 	}
 	var outCancel context.CancelFunc
 	clearedInbound := false
+	var cancelSessID string
 	if p.activeTr != nil && p.activeTr.ownerClientID == clientID {
 		if p.activeTr.Direction == "out" {
 			outCancel = p.outCancel
 			p.activeTr.State = "cancelled"
 		} else {
+			if p.inbound != nil {
+				cancelSessID = p.inbound.transferID
+			}
 			p.stopInboundStallTimerLocked()
 			p.inbound = nil
 			p.activeTr = nil
@@ -511,6 +522,9 @@ func (p *ProtocolEngine) AbortClientTransfers(clientID string) {
 		if reg := srv.PendingRegistry(); reg != nil {
 			reg.Decide(pendID, false)
 		}
+	}
+	if srv != nil && cancelSessID != "" {
+		srv.CancelSession(cancelSessID)
 	}
 	if clearedInbound {
 		p.storage.CleanIncomingTmp()
@@ -636,19 +650,28 @@ func (p *ProtocolEngine) CancelTransferForClient(callerClientID string) (int, er
 			p.notifyState()
 			return 0, nil
 		}
-		// Active inbound transfer owned by caller: discard inbound state & emit cancelled completion.
+		// Active inbound transfer owned by caller: cancel server session, discard inbound state & emit cancelled completion.
 		cancelledTr := *p.activeTr
 		cancelledTr.State = "cancelled"
 		cancelledTr.Error = "Transfer cancelled"
+		var cancelSessID string
+		var delivered []DeliveredFile
+		if p.inbound != nil {
+			cancelSessID = p.inbound.transferID
+			delivered = append([]DeliveredFile(nil), p.inbound.delivered...)
+		}
 		p.stopInboundStallTimerLocked()
 		p.inbound = nil
 		p.activeTr = nil
 		p.mu.Unlock()
 
+		if srv != nil && cancelSessID != "" {
+			srv.CancelSession(cancelSessID)
+		}
 		p.storage.CleanIncomingTmp()
 		p.notifyTransferActive(false, "", "")
 		if p.hooks.OnTransferDone != nil {
-			p.hooks.OnTransferDone(cancelledTr, nil)
+			p.hooks.OnTransferDone(cancelledTr, delivered)
 		} else {
 			p.notifyState()
 		}
@@ -718,6 +741,11 @@ func (p *ProtocolEngine) consumeEvents(ch <-chan lgevents.Event, stopCh <-chan s
 		case lgevents.TypeTransferRejected:
 			if m, ok := ev.Data.(map[string]string); ok {
 				p.handleRejectedEvent(m["pendingId"])
+			}
+
+		case lgevents.TypeTransferCancelled:
+			if m, ok := ev.Data.(map[string]string); ok {
+				p.handleCancelledEvent(m["sessionId"], m["by"])
 			}
 		}
 	}
@@ -894,6 +922,7 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 
 func (p *ProtocolEngine) handleProgressEvent(m map[string]interface{}) {
 	fileName, _ := m["file"].(string)
+	sessID, _ := m["sessionId"].(string)
 	written := toInt64(m["bytes"])
 	total := toInt64(m["total"])
 
@@ -903,6 +932,10 @@ func (p *ProtocolEngine) handleProgressEvent(m map[string]interface{}) {
 		return
 	}
 	if p.inbound != nil {
+		if sessID != "" && p.inbound.transferID != sessID {
+			p.mu.Unlock()
+			return
+		}
 		p.resetInboundStallTimerLocked(p.inbound.transferID)
 		p.inbound.fileBytes[fileName] = written
 		var sum int64
@@ -936,12 +969,13 @@ func (p *ProtocolEngine) handleProgressEvent(m map[string]interface{}) {
 
 func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 	fileName, _ := m["file"].(string)
+	sessID, _ := m["sessionId"].(string)
 	senderAlias, _ := m["senderAlias"].(string)
 	savedPath, _ := m["path"].(string)
 	fileType, _ := m["fileType"].(string)
 
 	p.mu.Lock()
-	if p.inbound == nil {
+	if p.inbound == nil || (sessID != "" && p.inbound.transferID != sessID) {
 		p.mu.Unlock()
 		if savedPath != "" && savedPath != "<clipboard>" {
 			_ = os.Remove(savedPath)
@@ -975,15 +1009,21 @@ func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 
 	p.mu.Lock()
 	if p.inbound != nil && p.inbound.transferID == transferID {
-		if deliverErr == nil && delivered.Path != "" {
-			p.inbound.delivered = append(p.inbound.delivered, delivered)
+		if deliverErr != nil {
+			p.inbound.failedFiles++
+			p.inbound.lastErr = deliverErr.Error()
+		} else {
+			if delivered.Path != "" {
+				p.inbound.delivered = append(p.inbound.delivered, delivered)
+			}
+			p.inbound.filesDone++
 		}
-		p.inbound.filesDone++
 		if p.activeTr != nil {
 			p.activeTr.FilesDone = p.inbound.filesDone
 			p.activeTr.CurrentFile = fileName
 		}
-		if p.inbound.filesDone >= p.inbound.filesTotal || p.inbound.filesTotal <= 1 {
+		processed := p.inbound.filesDone + p.inbound.failedFiles
+		if processed >= p.inbound.filesTotal || p.inbound.filesTotal <= 1 {
 			tr := ActiveTransfer{
 				TransferID:    transferID,
 				Direction:     "in",
@@ -998,9 +1038,13 @@ func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 				ownerClientID: ownerClientID,
 				ownerApp:      ownerPeer.AppID,
 			}
-			if deliverErr != nil {
-				tr.State = "error"
-				tr.Error = deliverErr.Error()
+			if p.inbound.failedFiles > 0 {
+				if len(p.inbound.delivered) > 0 {
+					tr.State = "partial"
+				} else {
+					tr.State = "error"
+				}
+				tr.Error = p.inbound.lastErr
 			}
 			doneTr = &tr
 			deliveredBatch = append([]DeliveredFile(nil), p.inbound.delivered...)
@@ -1022,6 +1066,49 @@ func (p *ProtocolEngine) handleCompleteEvent(m map[string]interface{}) {
 		if p.hooks.OnTransferDone != nil {
 			p.hooks.OnTransferDone(*doneTr, deliveredBatch)
 		}
+	} else {
+		p.notifyState()
+	}
+}
+
+func (p *ProtocolEngine) handleCancelledEvent(sessionID, by string) {
+	p.mu.Lock()
+	if p.inbound == nil || (sessionID != "" && p.inbound.transferID != sessionID) {
+		p.mu.Unlock()
+		return
+	}
+	delivered := append([]DeliveredFile(nil), p.inbound.delivered...)
+	var cancelledTr ActiveTransfer
+	if p.activeTr != nil {
+		cancelledTr = *p.activeTr
+	} else {
+		cancelledTr = ActiveTransfer{
+			TransferID:    p.inbound.transferID,
+			Direction:     "in",
+			PeerAlias:     p.inbound.senderAlias,
+			FilesDone:     p.inbound.filesDone,
+			FilesTotal:    p.inbound.filesTotal,
+			BytesTotal:    p.inbound.bytesTotal,
+			ownerClientID: p.inbound.ownerClientID,
+			ownerApp:      p.inbound.ownerPeer.AppID,
+		}
+	}
+	cancelledTr.State = "cancelled"
+	if by == "sender" {
+		cancelledTr.Error = "Cancelled by sender"
+	} else {
+		cancelledTr.Error = "Transfer cancelled"
+	}
+	p.stopInboundStallTimerLocked()
+	p.inbound = nil
+	p.activeTr = nil
+	p.mu.Unlock()
+
+	dlog.Infof("inbound cancelled id=%s app=%s by=%s files=%d/%d", cancelledTr.TransferID, cancelledTr.ownerApp, by, cancelledTr.FilesDone, cancelledTr.FilesTotal)
+	p.storage.CleanIncomingTmp()
+	p.notifyTransferActive(false, "", "")
+	if p.hooks.OnTransferDone != nil {
+		p.hooks.OnTransferDone(cancelledTr, delivered)
 	} else {
 		p.notifyState()
 	}

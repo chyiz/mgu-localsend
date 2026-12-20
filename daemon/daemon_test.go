@@ -1567,6 +1567,111 @@ func (m *memNet) Listen(addr string) net.Listener {
 	return ln
 }
 
+type memStream struct {
+	mu           sync.Mutex
+	buf          []byte
+	closed       bool
+	readDeadline time.Time
+	notify       chan struct{}
+}
+
+func newMemStream() *memStream {
+	return &memStream{notify: make(chan struct{}, 1)}
+}
+
+func (s *memStream) wake() {
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (s *memStream) write(p []byte) (int, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	s.buf = append(s.buf, p...)
+	s.mu.Unlock()
+	s.wake()
+	return len(p), nil
+}
+
+func (s *memStream) read(p []byte) (int, error) {
+	for {
+		s.mu.Lock()
+		if len(s.buf) > 0 {
+			n := copy(p, s.buf)
+			s.buf = s.buf[n:]
+			if len(s.buf) == 0 {
+				s.buf = nil
+			}
+			s.mu.Unlock()
+			return n, nil
+		}
+		if s.closed {
+			s.mu.Unlock()
+			return 0, io.EOF
+		}
+		dl := s.readDeadline
+		s.mu.Unlock()
+
+		if !dl.IsZero() {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			timer := time.NewTimer(rem)
+			select {
+			case <-s.notify:
+				timer.Stop()
+			case <-timer.C:
+				return 0, os.ErrDeadlineExceeded
+			}
+		} else {
+			<-s.notify
+		}
+	}
+}
+
+func (s *memStream) setReadDeadline(t time.Time) {
+	s.mu.Lock()
+	s.readDeadline = t
+	s.mu.Unlock()
+	s.wake()
+}
+
+func (s *memStream) close() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.wake()
+}
+
+type bufferedMemConn struct {
+	rx, tx *memStream
+	laddr  net.Addr
+	raddr  net.Addr
+}
+
+func newBufferedMemPipe(laddr, raddr net.Addr) (net.Conn, net.Conn) {
+	a2b := newMemStream()
+	b2a := newMemStream()
+	c1 := &bufferedMemConn{rx: b2a, tx: a2b, laddr: laddr, raddr: raddr}
+	c2 := &bufferedMemConn{rx: a2b, tx: b2a, laddr: raddr, raddr: laddr}
+	return c1, c2
+}
+
+func (c *bufferedMemConn) Read(p []byte) (int, error)         { return c.rx.read(p) }
+func (c *bufferedMemConn) Write(p []byte) (int, error)        { return c.tx.write(p) }
+func (c *bufferedMemConn) Close() error                       { c.rx.close(); c.tx.close(); return nil }
+func (c *bufferedMemConn) LocalAddr() net.Addr                { return c.laddr }
+func (c *bufferedMemConn) RemoteAddr() net.Addr               { return c.raddr }
+func (c *bufferedMemConn) SetReadDeadline(t time.Time) error  { c.rx.setReadDeadline(t); return nil }
+func (c *bufferedMemConn) SetWriteDeadline(_ time.Time) error { return nil }
+func (c *bufferedMemConn) SetDeadline(t time.Time) error      { c.rx.setReadDeadline(t); return nil }
+
 func (m *memNet) DialContext(ctx context.Context, _, addr string) (net.Conn, error) {
 	m.mu.Lock()
 	ln, ok := m.listeners[addr]
@@ -1574,7 +1679,7 @@ func (m *memNet) DialContext(ctx context.Context, _, addr string) (net.Conn, err
 	if !ok {
 		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrNotExist}
 	}
-	c1, c2 := net.Pipe()
+	c1, c2 := newBufferedMemPipe(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40000}, ln.addr)
 	select {
 	case ln.ch <- c2:
 		return c1, nil
@@ -2332,6 +2437,142 @@ func TestCorruptSettingsBackupAndIdentityPersistenceGuards(t *testing.T) {
 		if _, err := LoadOrCreateIdentity(idDir); err == nil {
 			t.Fatalf("expected unreadable cert.pem to return error rather than regenerating")
 		}
+	}
+}
+
+func TestInboundSessionCancelAndPartialBatchReporting(t *testing.T) {
+	mn := newMemNet()
+	dirB := t.TempDir()
+	dB, cleanB := startTestDaemon(t, dirB, &spyFirewall{}, mn, 54635, 0, nil)
+	defer cleanB()
+
+	evsB := make(chan IPCResponse, 32)
+	connB := newTestRPCClientWithEvents(t, dB, PeerIdentity{UID: 12305, GID: 12305, AppID: "localsend"}, evsB)
+	defer connB.Close()
+
+	if r := connB.call(t, IPCRequest{Op: "start_receive", DurationSec: 120, DestSubdir: "received"}); !r.OK {
+		t.Fatalf("start_receive: %+v", r)
+	}
+
+	senderID, err := LoadOrCreateIdentity(t.TempDir())
+	if err != nil {
+		t.Fatalf("sender identity: %v", err)
+	}
+	senderHTTP := newMemMTLSClient(t, senderID, mn)
+	baseURL := "https://127.0.0.1:54635"
+
+	// 1. Receiver cancel_transfer closes the localgo session so subsequent /upload gets 403!
+	type prepRes struct {
+		code      int
+		sessionID string
+		token     string
+	}
+	prepCh := make(chan prepRes, 1)
+	go func() {
+		code, sid, tok := postPrepareUpload(t, senderHTTP, baseURL, "Phone", senderID.Fingerprint, "clip.bin", 16, "application/octet-stream")
+		prepCh <- prepRes{code: code, sessionID: sid, token: tok}
+	}()
+	pend1 := waitPendingTransferID(t, connB)
+	if r := connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pend1, Accept: true}); !r.OK {
+		t.Fatalf("accept #1: %+v", r)
+	}
+	pr1 := <-prepCh
+	if pr1.code != http.StatusOK || pr1.sessionID != pend1 {
+		t.Fatalf("expected sessionID == pendingID (%q), got %+v", pend1, pr1)
+	}
+	drainEvents(evsB)
+	if r := connB.call(t, IPCRequest{Op: "cancel_transfer"}); !r.OK {
+		t.Fatalf("cancel_transfer #1: %+v", r)
+	}
+	done1 := waitTransferDoneEvent(t, evsB)
+	if done1.Transfer == nil || done1.Transfer.State != "cancelled" {
+		t.Fatalf("expected cancelled transfer_done, got %+v", done1)
+	}
+	// Attempting /upload after receiver cancel must be rejected (403), NOT accepted!
+	upReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/localsend/v2/upload?sessionId=%s&fileId=f1&token=%s", baseURL, pr1.sessionID, pr1.token), bytes.NewReader([]byte("0123456789abcdef")))
+	upResp, err := senderHTTP.Do(upReq)
+	if err != nil {
+		t.Fatalf("post upload after cancel: %v", err)
+	}
+	upResp.Body.Close()
+	if upResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on upload after CancelSession, got %d", upResp.StatusCode)
+	}
+
+	// 2. Sender /cancel immediately notifies receiving app with state="cancelled"!
+	prepCh2 := make(chan prepRes, 1)
+	go func() {
+		code, sid, tok := postPrepareUpload(t, senderHTTP, baseURL, "Phone", senderID.Fingerprint, "clip2.bin", 16, "application/octet-stream")
+		prepCh2 <- prepRes{code: code, sessionID: sid, token: tok}
+	}()
+	pend2 := waitPendingTransferID(t, connB)
+	if r := connB.call(t, IPCRequest{Op: "respond_incoming", TransferID: pend2, Accept: true}); !r.OK {
+		t.Fatalf("accept #2: %+v", r)
+	}
+	pr2 := <-prepCh2
+	drainEvents(evsB)
+	cancelReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/localsend/v2/cancel?sessionId=%s", baseURL, pr2.sessionID), nil)
+	cancelResp, err := senderHTTP.Do(cancelReq)
+	if err != nil {
+		t.Fatalf("post /cancel: %v", err)
+	}
+	cancelResp.Body.Close()
+	done2 := waitTransferDoneEvent(t, evsB)
+	if done2.Transfer == nil || done2.Transfer.State != "cancelled" {
+		t.Fatalf("expected sender-cancelled transfer_done, got %+v", done2)
+	}
+
+	// 3. Multi-file batch with 1 success + 1 failed delivery reports state="partial" with the 1 delivered file.
+	stageOK := filepath.Join(dB.storage.IncomingTmpDir(), "ok_file")
+	_ = os.WriteFile(stageOK, []byte("good-bytes"), 0o640)
+	appDataDir := dB.resolver.AppDataDir(12305)
+	dB.mu.Lock()
+	var bClientID string
+	for cl := range dB.clients {
+		bClientID = cl.id
+	}
+	dB.mu.Unlock()
+	dB.proto.mu.Lock()
+	dB.proto.inbound = &inboundBatch{
+		transferID:    "batch_partial",
+		ownerClientID: bClientID,
+		ownerPeer:     PeerIdentity{UID: 12305, GID: 12305, AppID: "localsend"},
+		appDataDir:    appDataDir,
+		destSubdir:    "received",
+		senderAlias:   "Phone",
+		filesTotal:    2,
+		bytesTotal:    20,
+		fileBytes:     map[string]int64{},
+	}
+	dB.proto.activeTr = &ActiveTransfer{
+		TransferID:    "batch_partial",
+		Direction:     "in",
+		PeerAlias:     "Phone",
+		FilesTotal:    2,
+		BytesTotal:    20,
+		State:         "transferring",
+		ownerClientID: bClientID,
+		ownerApp:      "localsend",
+	}
+	dB.proto.mu.Unlock()
+	drainEvents(evsB)
+	dB.proto.handleCompleteEvent(map[string]interface{}{
+		"sessionId":   "batch_partial",
+		"file":        "good.txt",
+		"senderAlias": "Phone",
+		"path":        stageOK,
+		"fileType":    "text/plain",
+	})
+	dB.proto.handleCompleteEvent(map[string]interface{}{
+		"sessionId":   "batch_partial",
+		"file":        "missing.txt",
+		"senderAlias": "Phone",
+		"path":        filepath.Join(dB.storage.IncomingTmpDir(), "does_not_exist"),
+		"fileType":    "text/plain",
+	})
+	donePartial := waitTransferDoneEvent(t, evsB)
+	if donePartial.OK || donePartial.Transfer == nil || donePartial.Transfer.State != "partial" || len(donePartial.Files) != 1 {
+		t.Fatalf("expected partial transfer_done with 1 delivered file, got %+v (tr=%+v)", donePartial, donePartial.Transfer)
 	}
 }
 
