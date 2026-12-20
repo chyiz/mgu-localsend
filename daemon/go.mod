@@ -46,4 +46,4 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
-replace github.com/bethropolis/localgo => github.com/chyiz/localgo v0.7.1-0.20261216010153-08777fae11d8
+replace github.com/bethropolis/localgo => github.com/chyiz/localgo v0.7.1-0.20261220054700-7715d01fe11f

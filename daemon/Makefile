@@ -5,14 +5,14 @@ VERSION := $(shell node -e "console.log(require('./component.json').version)" 2>
 
 target:
 	mkdir -p build/target
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X main.DaemonVersion=$(VERSION)" -o build/target/$(BINARY) .
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags headless -trimpath -ldflags="-s -w -X main.DaemonVersion=$(VERSION)" -o build/target/$(BINARY) .
 
 host:
 	mkdir -p build/host
-	go build -ldflags="-X main.DaemonVersion=$(VERSION)" -o build/host/$(BINARY) .
+	go build -tags headless -ldflags="-X main.DaemonVersion=$(VERSION)" -o build/host/$(BINARY) .
 
 test:
-	go test -v -race ./...
+	go test -tags headless -v -race ./...
 
 clean:
 	rm -rf build
