@@ -146,85 +146,250 @@ func (r *PeerResolver) AppDataDir(uid int) string {
 	return filepath.Join(oapRoot, fmt.Sprintf("oap_%d", uid), "data")
 }
 
-// ValidateReadableFile ensures peer is authorized to hand off `requestedPath` to the root daemon.
+// OpenReadableFile opens and validates requestedPath ONCE under os.Root confinement so the
+// returned *os.File pins the validated inode across hashing and upload (eliminating TOCTOU
+// symlink-swap races). Caller owns closing the returned *os.File on success.
 // Rules:
-//  1. Resolves all symlinks (EvalSymlinks) to defeat symlink escapes.
-//  2. Must be a regular file (never devices, FIFOs, or directories).
-//  3. Allowed locations:
-//     - If peer.UID == 0 (root / tests): any regular file.
-//     - Inside `/var/opt/public/oap/oap_<peer.UID>/data/`.
-//     - Under `/tmp` or `/dev/shm` ONLY when owned by `peer.UID`.
-//     - Under USB root (`/media/<label>/...`) when `allowUSB` is true.
-//     - Under SharedRoots (default `/var/opt/hdshare`, `/mnt/share`) ONLY when the calling peer's
-//     kernel UID/GID/supplementary groups hold POSIX DAC/ACL traverse (+x) on every ancestor
-//     directory and read (+r) on the file (zero-copy sharing without privilege escalation).
-func (r *PeerResolver) ValidateReadableFile(peer PeerIdentity, requestedPath string, allowUSB bool) (string, os.FileInfo, error) {
-	if strings.TrimSpace(requestedPath) == "" {
-		return "", nil, fmt.Errorf("empty file path")
+//  1. Must be a regular file (never devices, FIFOs, or directories).
+//  2. Allowed locations:
+//     - If peer.UID == 0 (root / diagnostics): any regular file.
+//     - Inside `/var/opt/public/oap/oap_<peer.UID>/data/` via os.OpenRoot.
+//     - Under `/tmp` or `/dev/shm` via os.OpenRoot ONLY when f.Stat().Uid == peer.UID.
+//     - Under USB root (`/media/<label>/...`) via os.OpenRoot when allowUSB is true.
+//     - Under SharedRoots (default `/var/opt/hdshare`, `/mnt/share`) via os.OpenRoot ONLY
+//     when the calling peer's kernel UID/GID/supplementary groups hold POSIX DAC/ACL
+//     traverse (+x) on every ancestor directory fd and read (+r) on the opened file fd.
+func (r *PeerResolver) OpenReadableFile(peer PeerIdentity, requestedPath string, allowUSB bool) (*os.File, string, os.FileInfo, error) {
+	if strings.TrimSpace(requestedPath) == "" || strings.ContainsRune(requestedPath, '\x00') {
+		return nil, "", nil, fmt.Errorf("empty file path")
 	}
 	abs, err := filepath.Abs(requestedPath)
 	if err != nil {
-		return "", nil, fmt.Errorf("invalid path: %w", err)
-	}
-	realPath, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return "", nil, fmt.Errorf("file not found: %w", err)
-	}
-	info, err := os.Stat(realPath)
-	if err != nil {
-		return "", nil, fmt.Errorf("stat file: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return "", nil, fmt.Errorf("not a regular file")
+		return nil, "", nil, fmt.Errorf("invalid path: %w", err)
 	}
 
 	if peer.UID == 0 {
-		return realPath, info, nil
-	}
-
-	// Check 1: caller's own OAP data dir
-	appData := r.AppDataDir(peer.UID)
-	if realAppData, err := filepath.EvalSymlinks(appData); err == nil {
-		if pathWithinDir(realPath, realAppData) {
-			return realPath, info, nil
+		f, err := os.Open(abs)
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("file not found: %w", err)
 		}
-	} else if pathWithinDir(realPath, appData) {
-		return realPath, info, nil
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, "", nil, fmt.Errorf("stat file: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, "", nil, fmt.Errorf("not a regular file")
+		}
+		return f, abs, info, nil
 	}
 
-	// Check 2: file in /tmp or /dev/shm owned by caller's UID
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) == peer.UID {
-		for _, tmpRoot := range []string{"/tmp", "/dev/shm"} {
-			if realTmp, err := filepath.EvalSymlinks(tmpRoot); err == nil && pathWithinDir(realPath, realTmp) {
-				return realPath, info, nil
+	if peer.UID < 0 {
+		return nil, "", nil, fmt.Errorf("permission denied: unknown peer uid")
+	}
+
+	// Check 1: caller's own OAP data dir (confined via os.Root)
+	if f, canon, info, matched, err := openWithinRoot(r.AppDataDir(peer.UID), abs); matched {
+		if err != nil {
+			dlog.Warnf("OpenReadableFile denied in app sandbox for app=%s uid=%d path=%q: %v", peer.AppID, peer.UID, abs, err)
+			return nil, "", nil, err
+		}
+		return f, canon, info, nil
+	}
+
+	// Check 2: file in /tmp or /dev/shm owned by caller's UID (verified via f.Stat() on open fd)
+	for _, tmpRoot := range []string{"/tmp", "/dev/shm"} {
+		if f, canon, info, matched, err := openWithinRoot(tmpRoot, abs); matched {
+			if err != nil {
+				dlog.Warnf("OpenReadableFile denied in tmp sandbox for app=%s uid=%d path=%q: %v", peer.AppID, peer.UID, abs, err)
+				return nil, "", nil, err
 			}
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) == peer.UID {
+				return f, canon, info, nil
+			}
+			_ = f.Close()
+			// Fall through only if path is also inside a SharedRoot (e.g. unit tests under /tmp);
+			// otherwise deny outside sandbox below.
+			break
 		}
 	}
 
-	// Check 3: USB drive under USBRoot (read-only)
+	// Check 3: USB drive under USBRoot (read-only, confined via os.Root)
 	usbRoot := r.USBRoot
 	if usbRoot == "" {
 		usbRoot = "/media"
 	}
 	if allowUSB {
-		if realUSB, err := filepath.EvalSymlinks(usbRoot); err == nil && pathWithinDir(realPath, realUSB) {
-			return realPath, info, nil
+		if f, canon, info, matched, err := openWithinRoot(usbRoot, abs); matched {
+			if err != nil {
+				dlog.Warnf("OpenReadableFile denied in USB sandbox for app=%s uid=%d path=%q: %v", peer.AppID, peer.UID, abs, err)
+				return nil, "", nil, err
+			}
+			return f, canon, info, nil
 		}
 	}
 
 	// Check 4: shared head-unit media roots (e.g. /var/opt/hdshare, /mnt/share) guarded by
-	// strict POSIX DAC + Linux POSIX ACL read & traverse verification for the caller's creds.
-	if !r.isDeniedSharedTarget(realPath, usbRoot, allowUSB) && r.inSharedRoots(realPath) {
-		ok, why := peerCanReadPath(peer, realPath)
-		if ok {
-			return realPath, info, nil
+	// os.Root confinement + strict POSIX DAC/ACL traverse & read checks on opened fds.
+	if f, canon, info, matched, err := r.openInSharedRoots(peer, abs, usbRoot, allowUSB); matched {
+		if err != nil {
+			dlog.Warnf("OpenReadableFile denied shared read for app=%s uid=%d path=%q: %v", peer.AppID, peer.UID, abs, err)
+			return nil, "", nil, fmt.Errorf("permission denied: file not readable by app")
 		}
-		dlog.Warnf("ValidateReadableFile denied shared read for app=%s uid=%d path=%q: %s", peer.AppID, peer.UID, realPath, why)
-		return "", nil, fmt.Errorf("permission denied: file not readable by app")
+		return f, canon, info, nil
 	}
 
-	dlog.Warnf("ValidateReadableFile denied outside sandbox for app=%s uid=%d path=%q", peer.AppID, peer.UID, realPath)
-	return "", nil, fmt.Errorf("permission denied: file outside app sandbox")
+	dlog.Warnf("OpenReadableFile denied outside sandbox for app=%s uid=%d path=%q", peer.AppID, peer.UID, abs)
+	return nil, "", nil, fmt.Errorf("permission denied: file outside app sandbox")
+}
+
+// ValidateReadableFile verifies requestedPath is readable by peer without keeping the fd open.
+func (r *PeerResolver) ValidateReadableFile(peer PeerIdentity, requestedPath string, allowUSB bool) (string, os.FileInfo, error) {
+	f, canon, info, err := r.OpenReadableFile(peer, requestedPath, allowUSB)
+	if err != nil {
+		return "", nil, err
+	}
+	_ = f.Close()
+	return canon, info, nil
+}
+
+// relWithinRoot returns (realRoot, slashRel, true) when abs lies syntactically inside rootDir
+// (or its OS-resolved symlink root, e.g. /var -> /private/var on macOS).
+func relWithinRoot(rootDir, abs string) (string, string, bool) {
+	if rootDir == "" {
+		return "", "", false
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	realRoot := cleanRoot
+	if rr, err := filepath.EvalSymlinks(cleanRoot); err == nil {
+		realRoot = rr
+	}
+	for _, base := range []string{cleanRoot, realRoot} {
+		rel, err := filepath.Rel(base, abs)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			continue
+		}
+		return realRoot, filepath.ToSlash(rel), true
+	}
+	return "", "", false
+}
+
+// openWithinRoot checks whether abs falls under rootDir, opens it strictly via os.OpenRoot,
+// and verifies via f.Stat() that the opened target is a regular file.
+func openWithinRoot(rootDir, abs string) (*os.File, string, os.FileInfo, bool, error) {
+	realRoot, rel, ok := relWithinRoot(rootDir, abs)
+	if !ok {
+		return nil, "", nil, false, nil
+	}
+	root, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return nil, "", nil, true, fmt.Errorf("permission denied: sandbox root unavailable")
+	}
+	defer root.Close()
+
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, "", nil, true, fmt.Errorf("permission denied: %w", err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, "", nil, true, fmt.Errorf("stat file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, "", nil, true, fmt.Errorf("not a regular file")
+	}
+	return f, filepath.Join(realRoot, filepath.FromSlash(rel)), info, true, nil
+}
+
+func (r *PeerResolver) openInSharedRoots(peer PeerIdentity, abs, usbRoot string, allowUSB bool) (*os.File, string, os.FileInfo, bool, error) {
+	roots := r.SharedRoots
+	if roots == nil {
+		roots = defaultSharedRoots
+	}
+	groups := peerGroupSet(peer)
+
+	for _, sharedRoot := range roots {
+		realRoot, rel, ok := relWithinRoot(sharedRoot, abs)
+		if !ok {
+			continue
+		}
+		canon := filepath.Join(realRoot, filepath.FromSlash(rel))
+		if r.isDeniedSharedTarget(realRoot, usbRoot, allowUSB) || r.isDeniedSharedTarget(canon, usbRoot, allowUSB) {
+			return nil, "", nil, false, nil
+		}
+
+		// Verify ancestor traverse (+x) from "/" down to realRoot using opened directory fds.
+		if okPerm, why := checkAncestorsTraversable(realRoot, peer.UID, groups); !okPerm {
+			return nil, "", nil, true, fmt.Errorf("%s", why)
+		}
+
+		root, err := os.OpenRoot(realRoot)
+		if err != nil {
+			return nil, "", nil, true, fmt.Errorf("open shared root: %w", err)
+		}
+
+		// Walk every segment inside shared root: reject symlinks and check +x on each directory fd.
+		segs := strings.Split(rel, "/")
+		cur := ""
+		var walkErr error
+		for i, seg := range segs {
+			if cur == "" {
+				cur = seg
+			} else {
+				cur = cur + "/" + seg
+			}
+			linfo, lerr := root.Lstat(cur)
+			if lerr != nil {
+				walkErr = fmt.Errorf("stat %q: %w", cur, lerr)
+				break
+			}
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				walkErr = fmt.Errorf("symlinks not allowed in shared root (%q)", cur)
+				break
+			}
+			if i < len(segs)-1 {
+				df, oerr := root.Open(cur)
+				if oerr != nil {
+					walkErr = fmt.Errorf("open dir %q: %w", cur, oerr)
+					break
+				}
+				okDir, why := checkFilePerm(df, peer.UID, groups, 0x1)
+				_ = df.Close()
+				if !okDir {
+					walkErr = fmt.Errorf("dir %q not traversable (%s)", filepath.Join(realRoot, filepath.FromSlash(cur)), why)
+					break
+				}
+			}
+		}
+		if walkErr != nil {
+			_ = root.Close()
+			return nil, "", nil, true, walkErr
+		}
+
+		f, err := root.Open(rel)
+		_ = root.Close()
+		if err != nil {
+			return nil, "", nil, true, fmt.Errorf("open file: %w", err)
+		}
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, "", nil, true, fmt.Errorf("stat file: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, "", nil, true, fmt.Errorf("not a regular file")
+		}
+		if okRead, why := checkFilePerm(f, peer.UID, groups, 0x4); !okRead {
+			_ = f.Close()
+			return nil, "", nil, true, fmt.Errorf("file %q not readable (%s)", canon, why)
+		}
+		return f, canon, info, true, nil
+	}
+	return nil, "", nil, false, nil
 }
 
 func (r *PeerResolver) isDeniedSharedTarget(realPath, usbRoot string, allowUSB bool) bool {
@@ -253,29 +418,13 @@ func (r *PeerResolver) isDeniedSharedTarget(realPath, usbRoot string, allowUSB b
 	return false
 }
 
-func (r *PeerResolver) inSharedRoots(realPath string) bool {
-	roots := r.SharedRoots
-	if roots == nil {
-		roots = defaultSharedRoots
-	}
-	for _, root := range roots {
-		if root == "" {
-			continue
-		}
-		if withinResolved(realPath, root) {
-			return true
-		}
-	}
-	return false
-}
-
 func withinResolved(realPath, dir string) bool {
 	if realDir, err := filepath.EvalSymlinks(dir); err == nil {
-		if pathWithinDir(realPath, realDir) {
+		if pathWithinDir(realPath, realDir) || filepath.Clean(realPath) == filepath.Clean(realDir) {
 			return true
 		}
 	}
-	return pathWithinDir(realPath, dir)
+	return pathWithinDir(realPath, dir) || filepath.Clean(realPath) == filepath.Clean(dir)
 }
 
 func peerGroupSet(peer PeerIdentity) map[int]struct{} {
@@ -291,19 +440,11 @@ func peerGroupSet(peer PeerIdentity) map[int]struct{} {
 	return set
 }
 
-// peerCanReadPath checks whether peer's (UID, GID, Groups) has POSIX DAC/ACL execute (+x)
-// permission on every ancestor directory from "/" down to filepath.Dir(realPath) AND read (+r)
-// permission on realPath itself.
-func peerCanReadPath(peer PeerIdentity, realPath string) (bool, string) {
-	if peer.UID < 0 {
-		return false, "unknown peer uid"
-	}
-	groups := peerGroupSet(peer)
-	clean := filepath.Clean(realPath)
-
-	// Collect ancestor directories from root down to parent of clean.
+// checkAncestorsTraversable checks POSIX DAC/ACL execute (+x) permission on every system
+// ancestor directory from "/" down to dir inclusive.
+func checkAncestorsTraversable(dir string, uid int, groups map[int]struct{}) (bool, string) {
 	var dirs []string
-	cur := filepath.Dir(clean)
+	cur := filepath.Clean(dir)
 	for {
 		dirs = append(dirs, cur)
 		parent := filepath.Dir(cur)
@@ -313,21 +454,28 @@ func peerCanReadPath(peer PeerIdentity, realPath string) (bool, string) {
 		cur = parent
 	}
 	for i := len(dirs) - 1; i >= 0; i-- {
-		if ok, why := checkPathPerm(dirs[i], peer.UID, groups, 0x1); !ok {
+		info, err := os.Stat(dirs[i])
+		if err != nil {
+			return false, fmt.Sprintf("dir %q stat failed (%v)", dirs[i], err)
+		}
+		entries, hasACL := readPosixACLPath(dirs[i])
+		if ok, why := evalInfoPerm(info, entries, hasACL, uid, groups, 0x1); !ok {
 			return false, fmt.Sprintf("dir %q not traversable (%s)", dirs[i], why)
 		}
-	}
-	if ok, why := checkPathPerm(clean, peer.UID, groups, 0x4); !ok {
-		return false, fmt.Sprintf("file %q not readable (%s)", clean, why)
 	}
 	return true, ""
 }
 
-func checkPathPerm(p string, uid int, groups map[int]struct{}, wantBit uint16) (bool, string) {
-	info, err := os.Stat(p)
+func checkFilePerm(f *os.File, uid int, groups map[int]struct{}, wantBit uint16) (bool, string) {
+	info, err := f.Stat()
 	if err != nil {
 		return false, err.Error()
 	}
+	entries, hasACL := readPosixACLFile(f)
+	return evalInfoPerm(info, entries, hasACL, uid, groups, wantBit)
+}
+
+func evalInfoPerm(info os.FileInfo, entries []posixACLEntry, hasACL bool, uid int, groups map[int]struct{}, wantBit uint16) (bool, string) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return false, "missing stat_t"
@@ -336,7 +484,7 @@ func checkPathPerm(p string, uid int, groups map[int]struct{}, wantBit uint16) (
 	fileGID := int(st.Gid)
 	mode := uint16(st.Mode & 0o777)
 
-	if entries, hasACL := readPosixACL(p); hasACL {
+	if hasACL {
 		if evalPosixACL(entries, fileUID, fileGID, uid, groups, wantBit) {
 			return true, ""
 		}

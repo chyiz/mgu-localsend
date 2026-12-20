@@ -782,7 +782,7 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		return IPCResponse{OK: true, State: &st}
 
 	case "send_file":
-		realPath, _, err := d.resolver.ValidateReadableFile(c.peer, req.Path, true)
+		f, realPath, info, err := d.resolver.OpenReadableFile(c.peer, req.Path, true)
 		if err != nil {
 			return IPCResponse{OK: false, Status: 403, Error: err.Error()}
 		}
@@ -790,7 +790,14 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		if name == "" {
 			name = filepath.Base(realPath)
 		}
-		return d.handleSend(c, req.PeerID, []SendSpec{{Path: realPath, FileName: name, MimeType: req.MimeType}})
+		return d.handleSend(c, req.PeerID, []SendSpec{{
+			Path:     realPath,
+			File:     f,
+			Size:     info.Size(),
+			ModTime:  info.ModTime(),
+			FileName: name,
+			MimeType: req.MimeType,
+		}})
 
 	case "send_multiple_files":
 		if len(req.Files) == 0 {
@@ -801,20 +808,29 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		}
 		specs := make([]SendSpec, 0, len(req.Files))
 		seen := make(map[string]struct{}, len(req.Files))
-		for _, f := range req.Files {
-			realPath, _, err := d.resolver.ValidateReadableFile(c.peer, f.Path, true)
+		for _, item := range req.Files {
+			f, realPath, info, err := d.resolver.OpenReadableFile(c.peer, item.Path, true)
 			if err != nil {
+				closeSendSpecs(specs)
 				return IPCResponse{OK: false, Status: 403, Error: err.Error()}
 			}
 			if _, dup := seen[realPath]; dup {
+				_ = f.Close()
 				continue
 			}
 			seen[realPath] = struct{}{}
-			name := f.Title
+			name := item.Title
 			if name == "" {
 				name = filepath.Base(realPath)
 			}
-			specs = append(specs, SendSpec{Path: realPath, FileName: name, MimeType: f.MimeType})
+			specs = append(specs, SendSpec{
+				Path:     realPath,
+				File:     f,
+				Size:     info.Size(),
+				ModTime:  info.ModTime(),
+				FileName: name,
+				MimeType: item.MimeType,
+			})
 		}
 		if len(specs) == 0 {
 			return IPCResponse{OK: false, Status: 400, Error: "no files selected"}
@@ -1133,6 +1149,13 @@ func (d *Daemon) finalizeDrainingOrExpiredReceive(ownerClientID string) {
 }
 
 func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCResponse {
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			closeSendSpecs(specs)
+		}
+	}()
+
 	if _, activeTr := d.proto.SnapshotStatus(); activeTr != nil {
 		return IPCResponse{OK: false, Status: 409, Error: "Another transfer is currently in progress"}
 	}
@@ -1181,6 +1204,7 @@ func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCRe
 		ownerID = c.id
 		ownerApp = c.peer.AppID
 	}
+	handedOff = true
 	go func() {
 		defer func() {
 			if sendLeaseID != "" {

@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 func getPeerCred(conn *net.UnixConn) (uid, gid, pid int, err error) {
@@ -64,20 +66,8 @@ func readPeerGroups(pid, primaryGID int) []int {
 	return out
 }
 
-// readPosixACL parses Linux's system.posix_acl_access xattr (POSIX_ACL_XATTR_VERSION == 2)
-// if present on path. Returns (nil, false) when the filesystem entry uses standard mode bits only.
-func readPosixACL(path string) ([]posixACLEntry, bool) {
-	buf := make([]byte, 512)
-	n, err := syscall.Getxattr(path, "system.posix_acl_access", buf)
-	if err == syscall.ERANGE {
-		sz, err2 := syscall.Getxattr(path, "system.posix_acl_access", nil)
-		if err2 != nil || sz <= 4 || sz > 65536 {
-			return nil, false
-		}
-		buf = make([]byte, sz)
-		n, err = syscall.Getxattr(path, "system.posix_acl_access", buf)
-	}
-	if err != nil || n < 4 {
+func parsePosixACLXattr(buf []byte, n int) ([]posixACLEntry, bool) {
+	if n < 4 {
 		return nil, false
 	}
 	ver := binary.LittleEndian.Uint32(buf[0:4])
@@ -99,4 +89,45 @@ func readPosixACL(path string) ([]posixACLEntry, bool) {
 		})
 	}
 	return entries, len(entries) > 0
+}
+
+// readPosixACLFile parses Linux's system.posix_acl_access xattr (POSIX_ACL_XATTR_VERSION == 2)
+// directly from an open file descriptor via fgetxattr(2), avoiding path-based races.
+func readPosixACLFile(f *os.File) ([]posixACLEntry, bool) {
+	if f == nil {
+		return nil, false
+	}
+	fd := int(f.Fd())
+	buf := make([]byte, 512)
+	n, err := unix.Fgetxattr(fd, "system.posix_acl_access", buf)
+	if err == unix.ERANGE {
+		sz, err2 := unix.Fgetxattr(fd, "system.posix_acl_access", nil)
+		if err2 != nil || sz <= 4 || sz > 65536 {
+			return nil, false
+		}
+		buf = make([]byte, sz)
+		n, err = unix.Fgetxattr(fd, "system.posix_acl_access", buf)
+	}
+	if err != nil {
+		return nil, false
+	}
+	return parsePosixACLXattr(buf, n)
+}
+
+// readPosixACLPath parses Linux's system.posix_acl_access xattr for trusted ancestor directories.
+func readPosixACLPath(path string) ([]posixACLEntry, bool) {
+	buf := make([]byte, 512)
+	n, err := syscall.Getxattr(path, "system.posix_acl_access", buf)
+	if err == syscall.ERANGE {
+		sz, err2 := syscall.Getxattr(path, "system.posix_acl_access", nil)
+		if err2 != nil || sz <= 4 || sz > 65536 {
+			return nil, false
+		}
+		buf = make([]byte, sz)
+		n, err = syscall.Getxattr(path, "system.posix_acl_access", buf)
+	}
+	if err != nil {
+		return nil, false
+	}
+	return parsePosixACLXattr(buf, n)
 }

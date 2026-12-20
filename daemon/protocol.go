@@ -68,10 +68,24 @@ type ActiveTransfer struct {
 }
 
 // SendSpec identifies one local file to upload to a peer.
+// IPC callers populate File (opened and validated once via OpenReadableFile) so hashing
+// and upload read exclusively from the pinned fd; Path-only specs remain supported for tests.
 type SendSpec struct {
 	Path     string
+	File     *os.File
+	Size     int64
+	ModTime  time.Time
 	FileName string
 	MimeType string
+}
+
+func closeSendSpecs(specs []SendSpec) {
+	for i := range specs {
+		if specs[i].File != nil {
+			_ = specs[i].File.Close()
+			specs[i].File = nil
+		}
+	}
 }
 
 // ReceivePolicy describes the active Receive Lease owner's policy when a phone posts /prepare-upload.
@@ -1023,6 +1037,8 @@ type armResult struct {
 }
 
 func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, specs []SendSpec, ownerID, ownerApp string, onArmed chan<- armResult) (ActiveTransfer, error) {
+	defer closeSendSpecs(specs)
+
 	signalArmed := func(status int, err error) {
 		if onArmed != nil {
 			onArmed <- armResult{status: status, err: err}
@@ -1037,12 +1053,36 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 	}
 
 	var totalBytes int64
-	paths := make([]string, 0, len(specs))
+	var paths []string
+	var sources []lgsend.Source
 	opts := []lgsend.SendOption{
 		lgsend.WithNonInteractive(true),
 		lgsend.WithVerify(true),
 	}
 	for _, sp := range specs {
+		if sp.File != nil {
+			size := sp.Size
+			modTime := sp.ModTime
+			if size <= 0 || modTime.IsZero() {
+				info, err := sp.File.Stat()
+				if err != nil {
+					wrapped := fmt.Errorf("cannot read %s: %w", sp.FileName, err)
+					signalArmed(400, wrapped)
+					return ActiveTransfer{}, wrapped
+				}
+				size = info.Size()
+				modTime = info.ModTime()
+			}
+			totalBytes += size
+			sources = append(sources, lgsend.Source{
+				FileName: sp.FileName,
+				Size:     size,
+				MimeType: sp.MimeType,
+				ModTime:  modTime,
+				Reader:   sp.File,
+			})
+			continue
+		}
 		info, err := os.Stat(sp.Path)
 		if err != nil {
 			wrapped := fmt.Errorf("cannot read %s: %w", sp.FileName, err)
@@ -1054,6 +1094,9 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 		if sp.FileName != "" && sp.FileName != filepath.Base(sp.Path) {
 			opts = append(opts, lgsend.WithRemoteName(sp.Path, sp.FileName))
 		}
+	}
+	if len(sources) > 0 {
+		opts = append(opts, lgsend.WithSources(sources...))
 	}
 
 	sendCtx, cancel := context.WithCancel(ctx)

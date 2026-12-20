@@ -19,6 +19,10 @@ func readPeerGroups(_ int, primaryGID int) []int {
 	return nil
 }
 
-func readPosixACL(_ string) ([]posixACLEntry, bool) {
+func readPosixACLFile(_ *os.File) ([]posixACLEntry, bool) {
+	return nil, false
+}
+
+func readPosixACLPath(_ string) ([]posixACLEntry, bool) {
 	return nil, false
 }

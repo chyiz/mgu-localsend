@@ -2,7 +2,10 @@ module github.com/chyiz/mgu-localsend/daemon
 
 go 1.26.3
 
-require github.com/bethropolis/localgo v0.7.0
+require (
+	github.com/bethropolis/localgo v0.7.0
+	golang.org/x/sys v0.47.0
+)
 
 require (
 	github.com/VividCortex/ewma v1.2.0 // indirect
@@ -40,7 +43,6 @@ require (
 	github.com/vbauerster/mpb/v7 v7.5.3 // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
 	golang.org/x/net v0.55.0 // indirect
-	golang.org/x/sys v0.47.0 // indirect
 	golang.org/x/term v0.45.0 // indirect
 	golang.org/x/text v0.37.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
