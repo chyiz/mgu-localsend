@@ -2252,6 +2252,48 @@ func TestReceiveLimitsClampingAndOverflowSafety(t *testing.T) {
 	}
 }
 
+func TestUTF8SafeFileNameAndAppNameSanitization(t *testing.T) {
+	fileCases := []string{
+		strings.Repeat("日本語", 25) + ".json",
+		strings.Repeat("🚗", 40) + ".mp4",
+		"invoice_\u202egnp.exe",
+		"report\x00\x1f\x7f\u2066name.txt",
+		strings.Repeat("a", 130) + "." + strings.Repeat("漢", 10),
+		"...",
+		"   \u202e\x7f  ",
+	}
+	for _, in := range fileCases {
+		got := sanitizeFileName(in)
+		if !utf8.ValidString(got) {
+			t.Fatalf("sanitizeFileName(%q) produced invalid UTF-8: %q", in, got)
+		}
+		if len(got) == 0 || len(got) > 120 {
+			t.Fatalf("sanitizeFileName(%q) length out of bounds: %d (%q)", in, len(got), got)
+		}
+		if strings.ContainsAny(got, "\x00\x1f\x7f\u202e\u2066") {
+			t.Fatalf("sanitizeFileName(%q) kept control/bidi chars: %q", in, got)
+		}
+	}
+
+	appCases := []string{
+		strings.Repeat("行車記錄", 10),
+		"Dashcam\x7f\u202eSender",
+		strings.Repeat("🚙", 12),
+	}
+	for _, in := range appCases {
+		got := sanitizeAppName(in)
+		if !utf8.ValidString(got) {
+			t.Fatalf("sanitizeAppName(%q) produced invalid UTF-8: %q", in, got)
+		}
+		if len(got) > 32 {
+			t.Fatalf("sanitizeAppName(%q) exceeds 32 bytes: %d (%q)", in, len(got), got)
+		}
+		if strings.ContainsAny(got, "\x00\x1f\x7f\u202e") {
+			t.Fatalf("sanitizeAppName(%q) kept control/bidi chars: %q", in, got)
+		}
+	}
+}
+
 func (c *testRPCClient) Close() { _ = c.conn.Close() }
 
 func (c *testRPCClient) call(t *testing.T, req IPCRequest) IPCResponse {

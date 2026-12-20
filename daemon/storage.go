@@ -374,7 +374,10 @@ func sanitizeFileName(name string) string {
 	base := filepath.Base(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
 	var b strings.Builder
 	for _, r := range base {
-		if r < 32 || r == '/' || r == '\\' || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|' {
+		if r < 0x20 || r == 0x7F || isBidiControl(r) {
+			continue
+		}
+		if r == '/' || r == '\\' || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|' {
 			b.WriteRune('_')
 		} else {
 			b.WriteRune(r)
@@ -382,14 +385,26 @@ func sanitizeFileName(name string) string {
 	}
 	out := strings.Trim(b.String(), " .")
 	if out == "" || out == "." || out == ".." {
-		out = "file_" + randomID(4)
+		return "file_" + randomID(4)
 	}
 	if len(out) > 120 {
 		ext := filepath.Ext(out)
+		stem := strings.TrimSuffix(out, ext)
 		if len(ext) > 16 {
-			ext = ext[:16]
+			ext = truncateUTF8(ext, 16)
 		}
-		out = out[:120-len(ext)] + ext
+		if ext == "." {
+			ext = ""
+		}
+		maxStem := 120 - len(ext)
+		if maxStem < 1 {
+			maxStem = 1
+		}
+		stem = strings.TrimRight(truncateUTF8(stem, maxStem), " .")
+		out = strings.Trim(stem+ext, " .")
+		if out == "" || out == "." || out == ".." {
+			return "file_" + randomID(4)
+		}
 	}
 	return out
 }

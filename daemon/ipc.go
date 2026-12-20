@@ -375,18 +375,7 @@ func clampDurationSec(sec, defSec int) int {
 }
 
 func sanitizeAppName(s string) string {
-	clean := strings.TrimSpace(s)
-	var b strings.Builder
-	for _, r := range clean {
-		if r >= 32 && r != '\n' && r != '\r' {
-			b.WriteRune(r)
-		}
-	}
-	out := strings.TrimSpace(b.String())
-	if len(out) > 32 {
-		out = out[:32]
-	}
-	return out
+	return sanitizeDisplayLabel(s, 32)
 }
 
 func normalizeExtensions(exts []string) []string {
