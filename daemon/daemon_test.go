@@ -2231,6 +2231,27 @@ func TestRespondIncomingValidationAndAcceptOnceTrust(t *testing.T) {
 	}
 }
 
+func TestReceiveLimitsClampingAndOverflowSafety(t *testing.T) {
+	if got := clampMaxFiles(0); got != maxSendBatchFiles {
+		t.Fatalf("clampMaxFiles(0) = %d, want %d", got, maxSendBatchFiles)
+	}
+	if got := clampMaxFiles(999999); got != maxSendBatchFiles {
+		t.Fatalf("clampMaxFiles(999999) = %d, want %d", got, maxSendBatchFiles)
+	}
+	if got := clampMaxFiles(5); got != 5 {
+		t.Fatalf("clampMaxFiles(5) = %d, want 5", got)
+	}
+	if got := clampMaxFileBytes(0); got != DefaultMaxFileBytes {
+		t.Fatalf("clampMaxFileBytes(0) = %d, want %d", got, DefaultMaxFileBytes)
+	}
+	if got := clampMaxFileBytes(1 << 60); got != maxAllowedFileBytes {
+		t.Fatalf("clampMaxFileBytes(1<<60) = %d, want %d", got, maxAllowedFileBytes)
+	}
+	if _, err := doubleBytes(1 << 62); err == nil {
+		t.Fatalf("expected doubleBytes overflow error")
+	}
+}
+
 func (c *testRPCClient) Close() { _ = c.conn.Close() }
 
 func (c *testRPCClient) call(t *testing.T, req IPCRequest) IPCResponse {

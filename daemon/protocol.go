@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -761,26 +762,25 @@ func (p *ProtocolEngine) handlePendingEvent(pt lghandlers.PendingTransfer) {
 		return
 	}
 
-	maxFiles := policy.MaxFiles
-	if maxFiles <= 0 {
-		maxFiles = maxSendBatchFiles
-	}
+	maxFiles := clampMaxFiles(policy.MaxFiles)
 	if len(pt.Files) == 0 || len(pt.Files) > maxFiles {
 		dlog.Warnf("inbound rejected id=%s app=%s from=%q: file count %d exceeds max %d", pt.ID, policy.OwnerPeer.AppID, pt.SenderAlias, len(pt.Files), maxFiles)
 		reg.Decide(pt.ID, false)
 		return
 	}
 
-	maxFileBytes := policy.MaxFileBytes
-	if maxFileBytes <= 0 {
-		maxFileBytes = DefaultMaxFileBytes
-	}
+	maxFileBytes := clampMaxFileBytes(policy.MaxFileBytes)
 
 	var totalBytes int64
 	files := make([]LSFileMeta, 0, len(pt.Files))
 	for _, f := range pt.Files {
 		if f.Size < 0 || f.Size > maxFileBytes || !fileExtensionAllowed(f.Name, policy.AcceptExtensions) {
 			dlog.Warnf("inbound rejected id=%s app=%s from=%q: file size=%d or extension disallowed (max=%d)", pt.ID, policy.OwnerPeer.AppID, pt.SenderAlias, f.Size, maxFileBytes)
+			reg.Decide(pt.ID, false)
+			return
+		}
+		if f.Size > math.MaxInt64-totalBytes {
+			dlog.Warnf("inbound rejected id=%s app=%s from=%q: total file size overflow", pt.ID, policy.OwnerPeer.AppID, pt.SenderAlias)
 			reg.Decide(pt.ID, false)
 			return
 		}
@@ -1108,6 +1108,11 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 				size = info.Size()
 				modTime = info.ModTime()
 			}
+			if size < 0 || size > math.MaxInt64-totalBytes {
+				err := fmt.Errorf("file batch size exceeds limit")
+				signalArmed(400, err)
+				return ActiveTransfer{}, err
+			}
 			totalBytes += size
 			sources = append(sources, lgsend.Source{
 				FileName: sp.FileName,
@@ -1123,6 +1128,11 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 			wrapped := fmt.Errorf("cannot read %s: %w", sp.FileName, err)
 			signalArmed(400, wrapped)
 			return ActiveTransfer{}, wrapped
+		}
+		if info.Size() < 0 || info.Size() > math.MaxInt64-totalBytes {
+			err := fmt.Errorf("file batch size exceeds limit")
+			signalArmed(400, err)
+			return ActiveTransfer{}, err
 		}
 		totalBytes += info.Size()
 		paths = append(paths, sp.Path)

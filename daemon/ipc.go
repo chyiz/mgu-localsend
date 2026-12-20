@@ -340,6 +340,27 @@ func isDebugAuthorized(peer PeerIdentity) bool {
 	return peer.UID == 0 || peer.AppID == "localsend"
 }
 
+const (
+	maxAllowedFileBytes int64 = DefaultMaxFileBytes * 8 // 4 GiB hard ceiling per file
+)
+
+func clampMaxFiles(n int) int {
+	if n <= 0 || n > maxSendBatchFiles {
+		return maxSendBatchFiles
+	}
+	return n
+}
+
+func clampMaxFileBytes(n int64) int64 {
+	if n <= 0 {
+		return DefaultMaxFileBytes
+	}
+	if n > maxAllowedFileBytes {
+		return maxAllowedFileBytes
+	}
+	return n
+}
+
 func clampDurationSec(sec, defSec int) int {
 	if sec <= 0 {
 		sec = defSec
@@ -1082,8 +1103,8 @@ func (d *Daemon) handleStartReceive(c *ipcClient, req IPCRequest) IPCResponse {
 		AppDataDir:       appDataDir,
 		DestSubdir:       cleanSub,
 		AcceptExtensions: exts,
-		MaxFileBytes:     req.MaxFileBytes,
-		MaxFiles:         req.MaxFiles,
+		MaxFileBytes:     clampMaxFileBytes(req.MaxFileBytes),
+		MaxFiles:         clampMaxFiles(req.MaxFiles),
 		AllowAutoAccept:  allowAuto,
 		ExpiresAt:        time.Now().Add(dur),
 		Draining:         false,
