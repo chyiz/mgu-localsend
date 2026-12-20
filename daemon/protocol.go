@@ -1419,11 +1419,6 @@ func classifySendError(err error) (string, string) {
 	return "peer_unreachable", "Could not reach receiving device"
 }
 
-func friendlySendError(err error) string {
-	_, msg := classifySendError(err)
-	return msg
-}
-
 func (p *ProtocolEngine) notifyState() {
 	if p.hooks.OnStateChange != nil {
 		p.hooks.OnStateChange()

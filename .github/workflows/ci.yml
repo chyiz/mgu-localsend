@@ -26,6 +26,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: daemon/go.mod
+          cache-dependency-path: daemon/go.sum
 
       - name: Check Go formatting and static analysis
         run: |

@@ -456,7 +456,7 @@ func (d *Daemon) ensureNetworkUpPinned() error {
 func (d *Daemon) startNetworkStack(iface string, port int, listenFn func(bindIP net.IP, port int) (net.Listener, int, error)) (net.IP, int, error) {
 	localIP, err := resolveInterfaceIPv4(iface)
 	if err != nil {
-		return nil, 0, fmt.Errorf("Connect your phone to CarPlay or car Wi-Fi first")
+		return nil, 0, fmt.Errorf("car Wi-Fi interface %s unavailable: %w", iface, err)
 	}
 	if err := d.firewall.Enable(); err != nil {
 		dlog.Warnf("firewall enable warning: %v", err)

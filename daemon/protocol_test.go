@@ -29,7 +29,7 @@ func TestEndToEndDirectAppReceivePerAppAutoAcceptAndLifecycle(t *testing.T) {
 
 	idleExited := make(chan struct{}, 1)
 	mn := newMemNet()
-	daemonA, cleanupA := startTestDaemon(t, dirA, fwA, mn, 54001, 200*time.Millisecond, func() {
+	_, cleanupA := startTestDaemon(t, dirA, fwA, mn, 54001, 200*time.Millisecond, func() {
 		select {
 		case idleExited <- struct{}{}:
 		default:
@@ -47,7 +47,7 @@ func TestEndToEndDirectAppReceivePerAppAutoAcceptAndLifecycle(t *testing.T) {
 	}
 
 	cleanupA()
-	daemonA, cleanupA = startTestDaemon(t, dirA, fwA, mn, 54001, 5*time.Second, nil)
+	daemonA, cleanupA := startTestDaemon(t, dirA, fwA, mn, 54001, 5*time.Second, nil)
 	defer cleanupA()
 
 	if fwA.isActive() || fwB.isActive() {
