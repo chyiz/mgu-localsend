@@ -1173,6 +1173,11 @@ func (p *ProtocolEngine) sendFilesInternal(ctx context.Context, peer PeerInfo, s
 		signalArmed(400, err)
 		return ActiveTransfer{}, err
 	}
+	if !strings.EqualFold(peer.Protocol, "https") {
+		err := fmt.Errorf("Encryption must be enabled on the receiving device")
+		signalArmed(403, err)
+		return ActiveTransfer{}, err
+	}
 
 	var totalBytes int64
 	var paths []string

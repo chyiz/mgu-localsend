@@ -1299,7 +1299,13 @@ func (d *Daemon) handleSend(c *ipcClient, peerID string, specs []SendSpec) IPCRe
 		if sendLeaseID != "" {
 			d.releaseDiscoveryLease(c, sendLeaseID)
 		}
-		return IPCResponse{OK: false, Status: 404, Error: "Device is no longer available"}
+		return IPCResponse{OK: false, Status: 404, Code: "peer_unavailable", Error: "Device is no longer available"}
+	}
+	if !strings.EqualFold(peer.Protocol, "https") {
+		if sendLeaseID != "" {
+			d.releaseDiscoveryLease(c, sendLeaseID)
+		}
+		return IPCResponse{OK: false, Status: 403, Code: "insecure_peer", Error: "Encryption must be enabled on the receiving device"}
 	}
 
 	armedCh := make(chan armResult, 1)

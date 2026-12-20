@@ -333,7 +333,7 @@ func (d *Discovery) RecordDevice(dev *lgmodel.Device) (PeerInfo, bool) {
 	if fp != "" && fp == d.identity.Fingerprint {
 		return PeerInfo{}, false // Ignore self
 	}
-	alias := strings.TrimSpace(dev.Alias)
+	alias := sanitizeDisplayLabel(dev.Alias, 40)
 	if alias == "" {
 		alias = dev.IP
 	}
@@ -351,21 +351,22 @@ func (d *Discovery) RecordDevice(dev *lgmodel.Device) (PeerInfo, bool) {
 	}
 	modelStr := ""
 	if dev.DeviceModel != nil {
-		modelStr = strings.TrimSpace(*dev.DeviceModel)
+		modelStr = sanitizeDisplayLabel(*dev.DeviceModel, 48)
 	}
 
+	nowMs := time.Now().UnixMilli()
 	peer := PeerInfo{
 		ID:          id,
 		IP:          dev.IP,
 		Port:        port,
 		Protocol:    proto,
 		Alias:       alias,
-		Version:     strings.TrimSpace(dev.Version),
+		Version:     sanitizeDisplayLabel(dev.Version, 16),
 		DeviceModel: modelStr,
-		DeviceType:  strings.TrimSpace(string(dev.DeviceType)),
+		DeviceType:  sanitizeDisplayLabel(string(dev.DeviceType), 24),
 		Fingerprint: fp,
 		Download:    dev.Download,
-		LastSeen:    time.Now().UnixMilli(),
+		LastSeen:    nowMs,
 	}
 
 	d.mu.Lock()
@@ -374,6 +375,20 @@ func (d *Discovery) RecordDevice(dev *lgmodel.Device) (PeerInfo, bool) {
 		return peer, false
 	}
 	prev, existed := d.peers[id]
+	if existed {
+		// Block HTTPS -> HTTP protocol downgrade for an existing peer.
+		if prev.Protocol == "https" && peer.Protocol != "https" {
+			d.mu.Unlock()
+			dlog.Warnf("discovery ignored protocol downgrade for peer %s (%s -> %s)", id, prev.Protocol, peer.Protocol)
+			return prev, false
+		}
+		// Block unverified IP hijack for a live fingerprinted peer (same fingerprint from a different IP).
+		if fp != "" && prev.IP != "" && peer.IP != "" && prev.IP != peer.IP && (nowMs-prev.LastSeen) < 90*1000 {
+			d.mu.Unlock()
+			dlog.Warnf("discovery ignored unverified IP change for peer %s (%s -> %s)", id, prev.IP, peer.IP)
+			return prev, false
+		}
+	}
 	d.peers[id] = peer
 	changed := !existed || prev.Alias != peer.Alias || prev.IP != peer.IP || prev.Port != peer.Port || prev.Protocol != peer.Protocol || prev.DeviceModel != peer.DeviceModel
 	d.mu.Unlock()
@@ -399,7 +414,7 @@ func (d *Discovery) PeersForApp(appID string) []PeerInfo {
 	d.mu.RUnlock()
 
 	for i := range out {
-		out[i].Trusted = appID != "" && d.settings.IsTrustedForApp(appID, out[i].Fingerprint)
+		out[i].Trusted = appID != "" && out[i].Protocol == "https" && out[i].Fingerprint != "" && d.settings.IsTrustedForApp(appID, out[i].Fingerprint)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return strings.ToLower(out[i].Alias) < strings.ToLower(out[j].Alias)

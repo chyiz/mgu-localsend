@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	lgmodel "github.com/bethropolis/localgo/pkg/model"
 )
 
 func TestIdentityAndRandomAlias(t *testing.T) {
@@ -2573,6 +2575,82 @@ func TestInboundSessionCancelAndPartialBatchReporting(t *testing.T) {
 	donePartial := waitTransferDoneEvent(t, evsB)
 	if donePartial.OK || donePartial.Transfer == nil || donePartial.Transfer.State != "partial" || len(donePartial.Files) != 1 {
 		t.Fatalf("expected partial transfer_done with 1 delivered file, got %+v (tr=%+v)", donePartial, donePartial.Transfer)
+	}
+}
+
+func TestDiscoveryBlocksDowngradeHijackAndRefusesHTTPPeers(t *testing.T) {
+	dir := t.TempDir()
+	d, cleanup := startTestDaemon(t, dir, &spyFirewall{}, newMemNet(), 54638, 0, nil)
+	defer cleanup()
+
+	c := newTestRPCClientAs(t, d, PeerIdentity{UID: 12305, GID: 12305, AppID: "localsend"})
+	defer c.Close()
+	if r := c.call(t, IPCRequest{Op: "start_discovery", DurationSec: 60}); !r.OK {
+		t.Fatalf("start_discovery: %+v", r)
+	}
+
+	fp := strings.Repeat("AB", 32)
+	_ = d.settings.TrustDeviceForApp("localsend", fp, "My iPhone", "iPhone")
+
+	// 1. Register legitimate HTTPS peer.
+	d.discovery.RecordDevice(&lgmodel.Device{
+		IP:          "172.16.222.105",
+		Port:        53317,
+		Protocol:    lgmodel.ProtocolTypeHTTPS,
+		Alias:       "My iPhone",
+		Fingerprint: fp,
+	})
+	p, ok := d.discovery.GetPeer(fp)
+	if !ok || p.Protocol != "https" || p.IP != "172.16.222.105" {
+		t.Fatalf("unexpected initial peer: ok=%v peer=%+v", ok, p)
+	}
+
+	// 2. Attempt HTTPS -> HTTP downgrade on same fingerprint: must be ignored.
+	d.discovery.RecordDevice(&lgmodel.Device{
+		IP:          "172.16.222.105",
+		Port:        53317,
+		Protocol:    lgmodel.ProtocolTypeHTTP,
+		Alias:       "My iPhone",
+		Fingerprint: fp,
+	})
+	p, _ = d.discovery.GetPeer(fp)
+	if p.Protocol != "https" {
+		t.Fatalf("expected HTTPS->HTTP downgrade blocked, got protocol=%q", p.Protocol)
+	}
+
+	// 3. Attempt unverified IP hijack on live fingerprinted peer: must be ignored.
+	d.discovery.RecordDevice(&lgmodel.Device{
+		IP:          "172.16.222.250",
+		Port:        53317,
+		Protocol:    lgmodel.ProtocolTypeHTTPS,
+		Alias:       "Evil Phone",
+		Fingerprint: fp,
+	})
+	p, _ = d.discovery.GetPeer(fp)
+	if p.IP != "172.16.222.105" {
+		t.Fatalf("expected unverified IP hijack blocked, got ip=%q", p.IP)
+	}
+
+	// 4. Plain HTTP peer must NEVER be marked Trusted, and send_file to it must be rejected (403 insecure_peer).
+	httpFP := strings.Repeat("CD", 32)
+	_ = d.settings.TrustDeviceForApp("localsend", httpFP, "Plain Mac", "macOS")
+	d.discovery.RecordDevice(&lgmodel.Device{
+		IP:          "172.16.222.106",
+		Port:        53317,
+		Protocol:    lgmodel.ProtocolTypeHTTP,
+		Alias:       "Plain Mac",
+		Fingerprint: httpFP,
+	})
+	for _, peer := range d.discovery.PeersForApp("localsend") {
+		if peer.ID == httpFP && peer.Trusted {
+			t.Fatalf("plain HTTP peer must never be reported as Trusted")
+		}
+	}
+	sample := filepath.Join(dir, "oap", "oap_12305", "data", "note.txt")
+	_ = os.WriteFile(sample, []byte("secret"), 0o640)
+	res := c.call(t, IPCRequest{Op: "send_file", PeerID: httpFP, Path: sample})
+	if res.OK || res.Status != 403 || res.Code != "insecure_peer" {
+		t.Fatalf("expected 403 insecure_peer sending to plain HTTP peer, got %+v", res)
 	}
 }
 
