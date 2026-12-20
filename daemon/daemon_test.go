@@ -2112,6 +2112,48 @@ func TestDrainingLeaseAtomicAndFallbackSelfHeal(t *testing.T) {
 	}
 }
 
+func TestDiscoveryLeaseRenewalCannotBeDeletedByStaleExpiry(t *testing.T) {
+	d, cleanup := startTestDaemon(t, t.TempDir(), &spyFirewall{}, newMemNet(), 54624, 0, nil)
+	defer cleanup()
+
+	c := newTestRPCClientAs(t, d, PeerIdentity{UID: 12328, GID: 12328, AppID: "localsend"})
+	defer c.Close()
+
+	if r := c.call(t, IPCRequest{Op: "start_discovery", DurationSec: 60}); !r.OK || !r.State.Discovering {
+		t.Fatalf("initial start_discovery failed: %+v", r)
+	}
+	d.mu.Lock()
+	var leaseID string
+	var oldGen uint64
+	var clientPtr *ipcClient
+	for cl := range d.clients {
+		clientPtr = cl
+	}
+	for id, entry := range d.discoveryLeases {
+		leaseID = id
+		oldGen = entry.gen
+	}
+	d.mu.Unlock()
+	if leaseID == "" || oldGen == 0 {
+		t.Fatalf("expected active discovery lease entry")
+	}
+
+	// Renew the exact same leaseID (simulating heartbeat renewal) so generation increments.
+	if err := d.acquireDiscoveryLease(clientPtr, leaseID, 60*time.Second); err != nil {
+		t.Fatalf("renew lease: %v", err)
+	}
+
+	// Fire the stale expiry callback from oldGen — it must NOT delete the renewed lease!
+	d.expireDiscoveryLease(clientPtr, leaseID, oldGen)
+
+	d.mu.Lock()
+	cur, stillPresent := d.discoveryLeases[leaseID]
+	d.mu.Unlock()
+	if !stillPresent || cur.gen <= oldGen {
+		t.Fatalf("stale expiry deleted renewed lease: stillPresent=%v cur=%+v oldGen=%d", stillPresent, cur, oldGen)
+	}
+}
+
 func (c *testRPCClient) Close() { _ = c.conn.Close() }
 
 func (c *testRPCClient) call(t *testing.T, req IPCRequest) IPCResponse {

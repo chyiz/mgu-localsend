@@ -58,6 +58,11 @@ const (
 	netStopping
 )
 
+type discoveryLeaseEntry struct {
+	timer *time.Timer
+	gen   uint64
+}
+
 // Daemon coordinates on-demand LocalSend sessions, firewall rules, per-app receive leases, and Unix socket IPC.
 type Daemon struct {
 	mu          sync.Mutex
@@ -88,7 +93,8 @@ type Daemon struct {
 	transferDir        string
 	drainFallbackGrace time.Duration
 	receiveLease       *ReceiveLease
-	discoveryLeases    map[string]*time.Timer // leaseID -> expiry timer
+	discoveryLeases    map[string]discoveryLeaseEntry // leaseID -> timer + generation
+	nextLeaseGen       uint64
 
 	// IPC state
 	clients        map[*ipcClient]struct{}
@@ -257,7 +263,7 @@ func NewDaemon(iface string, port int, idleExitDur time.Duration, identity *Iden
 		firewall:        fw,
 		resolver:        resolver,
 		onIdleExit:      onIdleExit,
-		discoveryLeases: map[string]*time.Timer{},
+		discoveryLeases: map[string]discoveryLeaseEntry{},
 		clients:         map[*ipcClient]struct{}{},
 	}
 	d.netCond = sync.NewCond(&d.mu)
@@ -425,12 +431,12 @@ func (d *Daemon) Shutdown() {
 	}
 	stopReceiveLeaseTimers(d.receiveLease)
 	d.receiveLease = nil
-	for _, t := range d.discoveryLeases {
-		if t != nil {
-			t.Stop()
+	for _, entry := range d.discoveryLeases {
+		if entry.timer != nil {
+			entry.timer.Stop()
 		}
 	}
-	d.discoveryLeases = map[string]*time.Timer{}
+	d.discoveryLeases = map[string]discoveryLeaseEntry{}
 	clients := make([]*ipcClient, 0, len(d.clients))
 	for c := range d.clients {
 		clients = append(clients, c)
@@ -1317,12 +1323,17 @@ func (d *Daemon) acquireDiscoveryLease(c *ipcClient, leaseID string, maxDur time
 		d.maybeStopNetwork()
 		return fmt.Errorf("daemon is shutting down")
 	}
-	if prev := d.discoveryLeases[leaseID]; prev != nil {
-		prev.Stop()
+	if prev, ok := d.discoveryLeases[leaseID]; ok && prev.timer != nil {
+		prev.timer.Stop()
 	}
-	d.discoveryLeases[leaseID] = time.AfterFunc(maxDur, func() {
-		d.releaseDiscoveryLease(c, leaseID)
-	})
+	d.nextLeaseGen++
+	gen := d.nextLeaseGen
+	d.discoveryLeases[leaseID] = discoveryLeaseEntry{
+		gen: gen,
+		timer: time.AfterFunc(maxDur, func() {
+			d.expireDiscoveryLease(c, leaseID, gen)
+		}),
+	}
 	if c != nil {
 		c.leases[leaseID] = struct{}{}
 	}
@@ -1333,10 +1344,27 @@ func (d *Daemon) acquireDiscoveryLease(c *ipcClient, leaseID string, maxDur time
 	return nil
 }
 
+func (d *Daemon) expireDiscoveryLease(c *ipcClient, leaseID string, gen uint64) {
+	d.mu.Lock()
+	cur, ok := d.discoveryLeases[leaseID]
+	if !ok || cur.gen != gen {
+		d.mu.Unlock()
+		return
+	}
+	delete(d.discoveryLeases, leaseID)
+	if c != nil {
+		delete(c.leases, leaseID)
+	}
+	d.mu.Unlock()
+
+	d.maybeStopNetwork()
+	d.BroadcastState()
+}
+
 func (d *Daemon) releaseDiscoveryLease(c *ipcClient, leaseID string) {
 	d.mu.Lock()
-	if t := d.discoveryLeases[leaseID]; t != nil {
-		t.Stop()
+	if cur, ok := d.discoveryLeases[leaseID]; ok && cur.timer != nil {
+		cur.timer.Stop()
 	}
 	delete(d.discoveryLeases, leaseID)
 	if c != nil {
@@ -1352,8 +1380,8 @@ func (d *Daemon) onClientDisconnect(c *ipcClient) {
 	d.mu.Lock()
 	delete(d.clients, c)
 	for id := range c.leases {
-		if t := d.discoveryLeases[id]; t != nil {
-			t.Stop()
+		if cur, ok := d.discoveryLeases[id]; ok && cur.timer != nil {
+			cur.timer.Stop()
 		}
 		delete(d.discoveryLeases, id)
 	}
@@ -1489,12 +1517,12 @@ func (d *Daemon) forceResetAllSessions(callerClientID string) {
 		}
 		d.receiveLease = nil
 	}
-	for _, t := range d.discoveryLeases {
-		if t != nil {
-			t.Stop()
+	for _, entry := range d.discoveryLeases {
+		if entry.timer != nil {
+			entry.timer.Stop()
 		}
 	}
-	d.discoveryLeases = map[string]*time.Timer{}
+	d.discoveryLeases = map[string]discoveryLeaseEntry{}
 	for cl := range d.clients {
 		cl.leases = map[string]struct{}{}
 	}
