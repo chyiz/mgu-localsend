@@ -1779,6 +1779,76 @@ func TestRejectUnidentifiedPeersAndAliasGuardrails(t *testing.T) {
 	}
 }
 
+func TestStalledIPCClientDoesNotBlockDaemon(t *testing.T) {
+	d, cleanup := startTestDaemon(t, t.TempDir(), &spyFirewall{}, newMemNet(), 54622, 0, nil)
+	defer cleanup()
+
+	// Connect a healthy client and a stalled client that never reads from its socket.
+	healthy := newTestRPCClientAs(t, d, PeerIdentity{UID: 12325, GID: 12325, AppID: "localsend"})
+	defer healthy.Close()
+
+	srvStalled, cliStalled := net.Pipe()
+	defer cliStalled.Close()
+	servedDone := make(chan struct{})
+	go func() {
+		defer close(servedDone)
+		d.ServeConn(srvStalled, PeerIdentity{UID: 12326, GID: 12326, AppID: "stalled_app"})
+	}()
+
+	// Wait for stalled client registration and discover its client ID.
+	var stalledID string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		for c := range d.clients {
+			if c.peer.AppID == "stalled_app" {
+				stalledID = c.id
+				break
+			}
+		}
+		d.mu.Unlock()
+		if stalledID != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if stalledID == "" {
+		t.Fatalf("stalled client did not register")
+	}
+
+	// Flood >40 state broadcasts to saturate the 32-slot sendCh while writeLoop blocks on net.Pipe().
+	for i := 0; i < 48; i++ {
+		d.BroadcastState()
+	}
+
+	// Sending a non-droppable transfer_done must return promptly (not deadlock) and evict the stalled client.
+	start := time.Now()
+	d.sendEventToClient(stalledID, IPCResponse{
+		Type: "transfer_done",
+		OK:   true,
+		Transfer: &ActiveTransfer{
+			TransferID: "tr_stalled_test",
+			Direction:  "in",
+			State:      "done",
+		},
+	})
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("non-droppable send to stalled client took too long: %s", elapsed)
+	}
+
+	// ServeConn must exit cleanly once enqueueRaw closes the stalled client.
+	select {
+	case <-servedDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("stalled client ServeConn did not exit after eviction")
+	}
+
+	// Healthy client must still respond normally.
+	if r := healthy.call(t, IPCRequest{Op: "ping"}); !r.OK {
+		t.Fatalf("healthy client ping failed after stalled client eviction: %+v", r)
+	}
+}
+
 func (c *testRPCClient) Close() { _ = c.conn.Close() }
 
 func (c *testRPCClient) call(t *testing.T, req IPCRequest) IPCResponse {

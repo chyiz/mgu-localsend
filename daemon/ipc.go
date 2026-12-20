@@ -553,6 +553,11 @@ func (d *Daemon) broadcastEvent(ev IPCResponse) {
 	}
 }
 
+const (
+	ipcWriteTimeout   = 2 * time.Second
+	ipcEnqueueTimeout = 250 * time.Millisecond
+)
+
 func (c *ipcClient) enqueueRaw(raw []byte, droppable bool) {
 	item := ipcOutbound{raw: raw}
 	if droppable {
@@ -564,7 +569,19 @@ func (c *ipcClient) enqueueRaw(raw []byte, droppable bool) {
 	}
 	select {
 	case c.sendCh <- item:
+		return
 	case <-c.doneCh:
+		return
+	default:
+	}
+	timer := time.NewTimer(ipcEnqueueTimeout)
+	defer timer.Stop()
+	select {
+	case c.sendCh <- item:
+	case <-c.doneCh:
+	case <-timer.C:
+		dlog.Warnf("ipc client %s (%s) send queue stalled; closing connection", c.id, c.peer.AppID)
+		c.close()
 	}
 }
 
@@ -600,16 +617,16 @@ func (c *ipcClient) writeJSONAndFlush(resp IPCResponse, timeout time.Duration) {
 }
 
 func (c *ipcClient) writeLoop() {
+	defer c.close()
 	for {
 		select {
 		case item := <-c.sendCh:
-			_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_ = c.conn.SetWriteDeadline(time.Now().Add(ipcWriteTimeout))
 			_, err := c.conn.Write(item.raw)
 			if item.done != nil {
 				close(item.done)
 			}
 			if err != nil {
-				_ = c.conn.Close()
 				return
 			}
 		case <-c.doneCh:
