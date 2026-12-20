@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -76,7 +77,13 @@ func (id *Identity) SecurityContext() *lgcrypto.StoredSecurityContext {
 	}
 }
 
+var (
+	errIdentityCorrupt = errors.New("corrupt identity")
+	errIdentityExpired = errors.New("certificate expired")
+)
+
 // LoadOrCreateIdentity loads a persisted ECDSA P-256 cert/key from dir or creates one.
+// Regenerates ONLY when files are missing, unparseable, or expired — never on transient I/O or permission errors.
 func LoadOrCreateIdentity(dir string) (*Identity, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create identity dir: %w", err)
@@ -84,8 +91,15 @@ func LoadOrCreateIdentity(dir string) (*Identity, error) {
 	certPath := filepath.Join(dir, "cert.pem")
 	keyPath := filepath.Join(dir, "key.pem")
 
-	if id, err := loadIdentity(certPath, keyPath); err == nil {
+	id, err := loadIdentity(certPath, keyPath)
+	if err == nil {
 		return id, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errIdentityCorrupt) && !errors.Is(err, errIdentityExpired) {
+		return nil, fmt.Errorf("load identity: %w", err)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		dlog.Warnf("regenerating TLS identity (%v)", err)
 	}
 	return createAndSaveIdentity(certPath, keyPath)
 }
@@ -101,18 +115,18 @@ func loadIdentity(certPath, keyPath string) (*Identity, error) {
 	}
 	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errIdentityCorrupt, err)
 	}
 	if len(tlsCert.Certificate) == 0 {
-		return nil, fmt.Errorf("empty certificate chain")
+		return nil, fmt.Errorf("%w: empty certificate chain", errIdentityCorrupt)
 	}
 	parsed, err := x509.ParseCertificate(tlsCert.Certificate[0])
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errIdentityCorrupt, err)
 	}
 	// Regenerate if expired or expiring soon (ignore far-past car clock by checking only NotAfter).
 	if time.Now().After(parsed.NotAfter.Add(-24 * time.Hour)) {
-		return nil, fmt.Errorf("certificate expired")
+		return nil, errIdentityExpired
 	}
 	tlsCert.Leaf = parsed
 	return &Identity{
@@ -201,17 +215,37 @@ func CertFingerprint(der []byte) string {
 }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
+	tmp := path + ".tmp." + randomID(4)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, mode); err != nil {
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
+	}
+	if dirF, derr := os.Open(filepath.Dir(path)); derr == nil {
+		_ = dirF.Sync()
+		_ = dirF.Close()
 	}
 	return nil
 }

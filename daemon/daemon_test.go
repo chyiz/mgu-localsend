@@ -2294,6 +2294,47 @@ func TestUTF8SafeFileNameAndAppNameSanitization(t *testing.T) {
 	}
 }
 
+func TestCorruptSettingsBackupAndIdentityPersistenceGuards(t *testing.T) {
+	dir := t.TempDir()
+	settingsPath := filepath.Join(dir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte("{not-valid-json"), 0o640); err != nil {
+		t.Fatalf("write corrupt settings: %v", err)
+	}
+	st, err := LoadSettingsStore(dir)
+	if err != nil {
+		t.Fatalf("LoadSettingsStore on corrupt json failed: %v", err)
+	}
+	if st.Snapshot().Alias == "" {
+		t.Fatalf("expected reinitialized alias")
+	}
+	matches, _ := filepath.Glob(filepath.Join(dir, "settings.json.corrupt-*"))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 corrupt backup file, got %v", matches)
+	}
+
+	// Corrupt cert.pem regenerates cleanly; unreadable cert.pem fails without regenerating (when non-root).
+	idDir := t.TempDir()
+	id1, err := LoadOrCreateIdentity(idDir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity #1: %v", err)
+	}
+	certPath := filepath.Join(idDir, "cert.pem")
+	if err := os.WriteFile(certPath, []byte("not-a-cert"), 0o600); err != nil {
+		t.Fatalf("corrupt cert: %v", err)
+	}
+	id2, err := LoadOrCreateIdentity(idDir)
+	if err != nil || id2.Fingerprint == id1.Fingerprint {
+		t.Fatalf("expected corrupt cert to regenerate new identity, err=%v same=%v", err, id2 != nil && id2.Fingerprint == id1.Fingerprint)
+	}
+	if os.Geteuid() != 0 {
+		_ = os.Chmod(certPath, 0o000)
+		defer os.Chmod(certPath, 0o600)
+		if _, err := LoadOrCreateIdentity(idDir); err == nil {
+			t.Fatalf("expected unreadable cert.pem to return error rather than regenerating")
+		}
+	}
+}
+
 func (c *testRPCClient) Close() { _ = c.conn.Close() }
 
 func (c *testRPCClient) call(t *testing.T, req IPCRequest) IPCResponse {

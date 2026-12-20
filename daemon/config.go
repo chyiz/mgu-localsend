@@ -66,7 +66,7 @@ func LoadSettingsStore(dataDir string) (*SettingsStore, error) {
 	raw, err := os.ReadFile(p)
 	if err == nil {
 		var loaded Settings
-		if json.Unmarshal(raw, &loaded) == nil {
+		if uerr := json.Unmarshal(raw, &loaded); uerr == nil {
 			if strings.TrimSpace(loaded.Alias) != "" {
 				s.cur.Alias = sanitizeAlias(loaded.Alias)
 			}
@@ -82,9 +82,16 @@ func LoadSettingsStore(dataDir string) (*SettingsStore, error) {
 					s.cur.Apps[appID] = appCfg
 				}
 			}
+		} else {
+			backup := fmt.Sprintf("%s.corrupt-%d", p, time.Now().Unix())
+			_ = os.Rename(p, backup)
+			dlog.Warnf("settings.json corrupt (%v); backed up to %s and reinitialized", uerr, backup)
+			_ = s.saveLocked()
 		}
-	} else {
+	} else if os.IsNotExist(err) {
 		_ = s.saveLocked()
+	} else {
+		return nil, fmt.Errorf("read settings.json: %w", err)
 	}
 
 	return s, nil
@@ -295,9 +302,5 @@ func (s *SettingsStore) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, append(raw, '\n'), 0o640); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
+	return writeFileAtomic(s.path, append(raw, '\n'), 0o640)
 }
