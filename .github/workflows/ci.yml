@@ -61,5 +61,5 @@ jobs:
       - name: Build MGU Store packages and run ES2017 syntax gate
         run: |
           python3 scripts/build_app.py --omit-sdk localsend
-          node vendor/mgu-kit/tools/check_es2017.js apps/localsend/*.js client/*.js test/*.js dist/localsend/source/javascript/kit/*.js
+          node vendor/mgu-kit/tools/check_es2017.js apps/localsend/*.js apps/localsend/lib/*.js apps/localsend/lib/views/*.js client/*.js test/*.js dist/localsend/source/javascript/kit/*.js
           node scripts/pack_tool.js
