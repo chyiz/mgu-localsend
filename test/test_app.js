@@ -88,7 +88,8 @@ class MockClient extends EventEmitter {
         this.calls = [];
         this.debugCalls = 0;
         this.state = {
-            version: '0.2.5',
+            apiVersion: 1,
+            version: '0.3.0',
             protocolVersion: '2.2',
             alias: 'Happy Apple',
             fingerprint: 'AABBCC',
@@ -141,17 +142,17 @@ class MockClient extends EventEmitter {
     }
     startDiscovery(dur) {
         this.calls.push(['startDiscovery', dur]);
-        this.state = Object.assign({}, this.state, {
+        this.pushState({
             active: true,
             discovering: true,
-            peers: [{ id: 'PEER1', alias: 'Clean Lemon', deviceModel: 'iPhone', deviceType: 'mobile', trusted: true }]
+            peers: [{ id: 'PEER1', alias: 'Clean Lemon', deviceModel: 'iPhone', deviceType: 'mobile', protocol: 'https', trusted: true }]
         });
         return Promise.resolve({ ok: true, state: this.state });
     }
     stopDiscovery() {
         this.calls.push(['stopDiscovery']);
         var stillActive = !!(this.state.receiving || this.state.draining);
-        this.state = Object.assign({}, this.state, {
+        this.pushState({
             active: stillActive,
             discovering: false,
             peers: stillActive ? this.state.peers : []
@@ -163,15 +164,16 @@ class MockClient extends EventEmitter {
         if (this.state.busy) {
             var err = new Error('Another transfer is currently in progress');
             err.status = 409;
+            err.code = 'busy';
             return Promise.reject(err);
         }
-        this.state = Object.assign({}, this.state, {
+        this.pushState({
             active: true,
             receiving: true,
             draining: false,
             receiveOwner: 'self',
             remainingSec: (opts && opts.durationSec) || 300,
-            peers: [{ id: 'PEER1', alias: 'Clean Lemon', deviceModel: 'iPhone', deviceType: 'mobile', trusted: true }]
+            peers: [{ id: 'PEER1', alias: 'Clean Lemon', deviceModel: 'iPhone', deviceType: 'mobile', protocol: 'https', trusted: true }]
         });
         return Promise.resolve({ ok: true, state: this.state });
     }
@@ -180,7 +182,7 @@ class MockClient extends EventEmitter {
         this.calls.push(['stopReceive', ifIdle]);
         var hasIn = !!(this.state.activeTransfer && this.state.activeTransfer.direction === 'in');
         if (ifIdle && hasIn) {
-            this.state = Object.assign({}, this.state, {
+            this.pushState({
                 receiving: false,
                 draining: true,
                 remainingSec: 0
@@ -188,7 +190,7 @@ class MockClient extends EventEmitter {
             return Promise.resolve({ ok: true, state: this.state });
         }
         var stillActive = !!this.state.discovering;
-        this.state = Object.assign({}, this.state, {
+        this.pushState({
             active: stillActive,
             receiving: false,
             draining: false,
@@ -200,35 +202,37 @@ class MockClient extends EventEmitter {
     }
     refreshPeers() {
         this.calls.push(['refreshPeers']);
+        this.emit('state', this.state);
         return Promise.resolve({ ok: true, state: this.state });
     }
-    respondIncoming(id, accept) {
-        this.calls.push(['respondIncoming', id, accept]);
-        this.state = Object.assign({}, this.state, { pendingIncoming: null });
+    respondIncoming(id, accept, opts) {
+        this.calls.push(['respondIncoming', id, accept, opts]);
+        this.pushState({ pendingIncoming: null });
         return Promise.resolve({ ok: true, state: this.state });
     }
     cancelTransfer() {
         this.calls.push(['cancelTransfer']);
-        this.state = Object.assign({}, this.state, { activeTransfer: null });
+        this.pushState({ activeTransfer: null });
         return Promise.resolve({ ok: true, state: this.state });
     }
     sendFile(peerId, filePath, meta) {
         this.calls.push(['sendFile', peerId, filePath, meta]);
+        this.emit('state', this.state);
         return Promise.resolve({ ok: true, state: this.state });
     }
     newRandomName() {
         this.calls.push(['newRandomName']);
-        this.state = Object.assign({}, this.state, { alias: 'Silver Mango' });
+        this.pushState({ alias: 'Silver Mango' });
         return Promise.resolve({ ok: true, state: this.state });
     }
     setAutoAccept(enabled) {
         this.calls.push(['setAutoAccept', enabled]);
-        this.state = Object.assign({}, this.state, { autoAcceptTrusted: !!enabled });
+        this.pushState({ autoAcceptTrusted: !!enabled });
         return Promise.resolve({ ok: true, state: this.state });
     }
     forgetTrusted(fp) {
         this.calls.push(['forgetTrusted', fp]);
-        this.state = Object.assign({}, this.state, {
+        this.pushState({
             trusted: this.state.trusted.filter(function (t) { return t.fingerprint !== fp; })
         });
         return Promise.resolve({ ok: true, state: this.state });
@@ -251,7 +255,7 @@ class MockClient extends EventEmitter {
             activeTransfer: null,
             connectedClients: [{ appId: 'localsend', uid: 12305, pid: 505, discoveryLeases: 0, ownsReceive: false }]
         };
-        this.state = Object.assign({}, this.state, {
+        this.pushState({
             active: false,
             discovering: false,
             receiving: false,
@@ -265,8 +269,8 @@ class MockClient extends EventEmitter {
     }
     setDebugLog(enabled) {
         this.calls.push(['setDebugLog', !!enabled]);
-        this.state = Object.assign({}, this.state, { debugLog: !!enabled });
         this.debugSnapshot = Object.assign({}, this.debugSnapshot, { debugLog: !!enabled });
+        this.pushState({ debugLog: !!enabled });
         return Promise.resolve({ ok: true, debug: this.debugSnapshot, state: this.state });
     }
     getDebugLog() {
@@ -333,7 +337,7 @@ async function run() {
         assert.ok(/Discoverable \(4:55 left\)/.test(ui.texts.RCV_STATUS));
         ok('Receive starts Offline, toggles Start Receiving, and ticks countdown locally every second');
 
-        // 3. Incoming transfer opens INCOMING_POPUP -> Accept -> direct delivery into data/received + STATUS_POPUP
+        // 3. Incoming transfer opens 3-button INCOMING_POPUP -> Accept Once / Accept & Trust / Decline
         client.pushState({
             pendingIncoming: {
                 transferId: 'tr_99',
@@ -347,9 +351,41 @@ async function run() {
         assert.strictEqual(ui.opened[ui.opened.length - 1], 'INCOMING_POPUP');
         assert.ok(/Clean Lemon/.test(ui.texts.POP_BODY));
         assert.ok(/trip_route\.gpx/.test(ui.texts.POP_BODY));
-        await ui.click('BTN_POP_ACCEPT');
-        assert.deepStrictEqual(client.calls[client.calls.length - 1], ['respondIncoming', 'tr_99', true]);
+        assert.strictEqual(ui.texts.BTN_POP_ACCEPT_ONCE, 'Accept Once');
+        assert.strictEqual(ui.texts.BTN_POP_ACCEPT_TRUST, 'Accept & Trust');
+        assert.strictEqual(ui.texts.BTN_POP_DECLINE, 'Decline');
+        await ui.click('BTN_POP_ACCEPT_ONCE');
+        assert.deepStrictEqual(client.calls[client.calls.length - 1], ['respondIncoming', 'tr_99', true, { trust: false }]);
         assert.strictEqual(ui.closed[ui.closed.length - 1], 'INCOMING_POPUP');
+
+        // Accept & Trust sends trust: true
+        client.pushState({
+            pendingIncoming: {
+                transferId: 'tr_100',
+                senderAlias: 'Clean Lemon',
+                totalFiles: 1,
+                totalBytes: 1024,
+                files: [{ fileName: 'notes.txt' }]
+            }
+        });
+        await flushMicrotasks();
+        await ui.click('BTN_POP_ACCEPT_TRUST');
+        assert.deepStrictEqual(client.calls[client.calls.length - 1], ['respondIncoming', 'tr_100', true, { trust: true }]);
+
+        // Decline sends accept: false
+        client.pushState({
+            pendingIncoming: {
+                transferId: 'tr_101',
+                senderAlias: 'Unknown Phone',
+                totalFiles: 1,
+                totalBytes: 512,
+                files: [{ fileName: 'spam.bin' }]
+            }
+        });
+        await flushMicrotasks();
+        await ui.click('BTN_POP_DECLINE');
+        assert.deepStrictEqual(client.calls[client.calls.length - 1], ['respondIncoming', 'tr_101', false, undefined]);
+        assert.ok(/declined/i.test(ui.texts.RCV_HINT));
 
         // Simulate daemon delivering file directly into <dataDir>/received/trip_route.gpx
         var deliveredPath = path.join(dataDir, 'received', 'trip_route.gpx');
@@ -370,7 +406,25 @@ async function run() {
         assert.strictEqual(ui.texts.ST_POP_TITLE, 'File Received');
         assert.ok(/Saved trip_route\.gpx/.test(ui.texts.ST_POP_BODY));
         await ui.click('BTN_ST_POP_OK');
-        ok('incoming transfer delivers directly into app data/received folder and updates UI');
+
+        // Partial batch inbound transfer records delivered files and reports partial status cleanly
+        client.emit('transfer_done', {
+            ok: false,
+            errorCode: 'partial',
+            transfer: { direction: 'in', state: 'partial', filesDone: 1, filesTotal: 2, errorCode: 'partial' },
+            files: [{
+                fileName: 'trip_route.gpx',
+                path: deliveredPath,
+                size: 27,
+                senderAlias: 'Clean Lemon',
+                createdAt: Date.now() + 1000
+            }]
+        });
+        await flushMicrotasks();
+        assert.strictEqual(ui.texts.ST_POP_TITLE, 'Transfer Partially Complete');
+        assert.ok(/Saved 1 of 2 files/.test(ui.texts.ST_POP_BODY));
+        await ui.click('BTN_ST_POP_OK');
+        ok('incoming 3-button popup, direct delivery, and partial batch status work cleanly');
 
         // 4. Received Files & File Details use direct Node fs (USB export with deduplication, 2-tap delete, Send handoff)
         await ui.click('BTN_RECEIVED_FILES');
@@ -569,18 +623,43 @@ async function run() {
         assert.strictEqual(ctrl.sendSelection, null);
         ok('Diagnostic logging toggle and Send Diagnostic Log bundle + cleanup work');
 
-        // 7c. Older incompatible daemon version prompts update and refuses incompatible RPCs
+        // 7c. Older incompatible daemon (without apiVersion and version < 0.3.0) prompts update and refuses incompatible RPCs
         await ui.click('TB_RECEIVE');
         var callsBeforeOld = client.calls.length;
-        client.pushState({ version: '0.2.4', receiving: false, receiveOwner: 'none' });
+        client.pushState({ apiVersion: undefined, version: '0.2.5', receiving: false, receiveOwner: 'none' });
         assert.strictEqual(ui.texts.RCV_STATUS, 'Service update required');
         assert.ok(/Update MGU LocalSend Service/.test(ui.texts.RCV_HINT));
         await ui.click('BTN_TOGGLE_RCV');
         assert.strictEqual(client.calls.length, callsBeforeOld, 'must not call startReceive against older daemon');
-        client.pushState({ version: '0.2.5' });
+        client.pushState({ apiVersion: 1, version: '0.3.0' });
+        assert.strictEqual(ctrl.isDaemonIncompatible(), false);
         ok('incompatible lower daemon version is rejected cleanly with update prompt');
 
-        // 8. End-User-First UI Copy Audit across all normal operational screens (excluding ABOUT credits & DIAGNOSTICS debug screen)
+        // 7d. Coded error mapping, HTTP peer indicator, empty version fallback, and hasActiveSession
+        var uiMod = require('../apps/localsend/ui_controller');
+        assert.strictEqual(uiMod.friendlyError({ code: 'peer_declined' }), 'Transfer was declined on the receiving device.');
+        assert.strictEqual(uiMod.friendlyError({ code: 'insecure_peer' }), 'Enable encryption in LocalSend on the receiving device to send files.');
+        assert.strictEqual(uiMod.friendlyError({ code: 'tls_mismatch' }), 'Could not verify the receiving device. Refresh nearby devices and try again.');
+        assert.strictEqual(uiMod.friendlyError({ code: 'disk_full' }), 'Not enough storage space left on the car. Remove saved files in Settings.');
+        assert.strictEqual(uiMod.friendlyError({ code: 'rate_limited' }), 'Too many requests right now. Wait a moment and try again.');
+        assert.strictEqual(uiMod.friendlyError({ code: 'unknown_future_code', message: 'raw /var/opt/secret detail' }), 'Something went wrong. Please try again.');
+        // HTTP peer renders "Not encrypted" hint in Send tab
+        await ui.click('TB_SEND');
+        client.pushState({
+            peers: [{ id: 'P_HTTP', alias: 'Plain Phone', deviceModel: 'Android', protocol: 'http', trusted: false }]
+        });
+        assert.ok(/Not encrypted/.test(ui.rows.SND_PEER_0.Text2ndRow));
+        // Empty version hides version number in About and Settings
+        var prevVer = ctrl.appVersion;
+        ctrl.appVersion = '';
+        ctrl.renderAbout();
+        assert.strictEqual(ui.texts.ABT_BODY.indexOf('Version '), -1);
+        await ui.click('TB_SETTINGS');
+        assert.strictEqual(ui.rows.SET_ABOUT.Text2ndRow, 'Protocol and open-source credits');
+        ctrl.appVersion = prevVer;
+        ok('coded error mapping, HTTP peer label, and empty version fallback work cleanly');
+
+        // 8. End-User-First UI Copy Audit across all normal operational screens & ERROR_MESSAGES (excluding ABOUT credits & DIAGNOSTICS debug screen)
         var diagKeys = {
             DIAG_HDR: 1, DIAG_SUMMARY: 1, DIAG_CLIENTS: 1, DIAG_NOTICE: 1,
             BTN_DIAG_REFRESH: 1, BTN_DIAG_LOG: 1, BTN_DIAG_SEND_LOG: 1, BTN_DIAG_RESET: 1
@@ -596,26 +675,32 @@ async function run() {
             if (ui.rows[k].Text1stRow) normalTexts.push(ui.rows[k].Text1stRow);
             if (ui.rows[k].Text2ndRow) normalTexts.push(ui.rows[k].Text2ndRow);
         });
+        Object.keys(uiMod.ERROR_MESSAGES).forEach(function (code) {
+            normalTexts.push(uiMod.ERROR_MESSAGES[code]);
+        });
         var joined = normalTexts.join('\n');
         var forbidden = [
             /mTLS/i, /SHA-256/i, /nftables/i, /systemd/i, /Unix socket/i, /\bdaemon\b/i, /\bIPC\b/,
-            /SO_PEERCRED/, /wlan_bridge/, /\/var\/opt\//, /Start Sharing/i, /Stop Sharing/i
+            /SO_PEERCRED/, /wlan_bridge/, /\/var\/opt\//, /Start Sharing/i, /Stop Sharing/i,
+            /peer_unavailable/, /peer_declined/, /insecure_peer/, /tls_mismatch/, /disk_full/, /EACCES/, /ENOSPC/
         ];
         forbidden.forEach(function (re) {
             assert.strictEqual(re.test(joined), false, 'Forbidden UI copy matched ' + re + ' in:\n' + joined);
         });
-        var friendlyError = require('../apps/localsend/ui_controller').friendlyError;
-        var leakedErr = friendlyError(new Error('EACCES: permission denied, unlink /var/opt/public/oap/oap_12305/data/secret'));
+        var leakedErr = uiMod.friendlyError(new Error('EACCES: permission denied, unlink /var/opt/public/oap/oap_12305/data/secret'));
         assert.strictEqual(leakedErr.indexOf('EACCES'), -1);
         assert.strictEqual(leakedErr.indexOf('/var/opt/'), -1);
-        ok('End-User-First copy audit passed across all normal screens');
+        ok('End-User-First copy audit passed across all normal screens and error messages');
 
-        // 9. Vehicle sleep stops active receive immediately (ifIdle: false)
+        // 9. Vehicle sleep stops active receive immediately (ifIdle: false) & tracks hasActiveSession
         await ui.click('TB_RECEIVE');
+        assert.strictEqual(ctrl.hasActiveSession(), false);
         await ui.click('BTN_TOGGLE_RCV');
         assert.strictEqual(client.state.receiving, true);
+        assert.strictEqual(ctrl.hasActiveSession(), true);
         ctrl.onVehicleSleep();
         assert.deepStrictEqual(client.calls[client.calls.length - 1], ['stopReceive', false]);
+        assert.strictEqual(ctrl.hasActiveSession(), false);
         ok('onVehicleSleep stops active receive session immediately');
     } finally {
         fs.rmSync(sandboxRoot, { recursive: true, force: true });

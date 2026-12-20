@@ -22,7 +22,7 @@
   "mguHmi": ["ID7"],
   "kitModules": ["toolbar_icon"],
   "requires": {
-    "mgu-localsend": "0.2.5"
+    "mgu-localsend": "0.3.0"
   },
   "signals": {
     "de.bmw.infrastructure.VehicleCondition": {
@@ -89,7 +89,8 @@
       "items": [
         ["text", "POP_TITLE", "Incoming Transfer"],
         ["text3", "POP_BODY", ""],
-        ["popupbutton", "BTN_POP_ACCEPT", "Accept Transfer"],
+        ["popupbutton", "BTN_POP_ACCEPT_ONCE", "Accept Once"],
+        ["popupbutton", "BTN_POP_ACCEPT_TRUST", "Accept & Trust"],
         ["popupbutton", "BTN_POP_DECLINE", "Decline"]
       ]
     },

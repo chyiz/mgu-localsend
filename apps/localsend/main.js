@@ -52,7 +52,7 @@ mgu.run({
             dataDir: ctx.dataDir,
             usbRoot: '/media',
             log: log,
-            version: (ctx.spec && ctx.spec.version) || '0.2.3',
+            version: (ctx.spec && ctx.spec.version) || '',
             setToolbarIcon: tbIcons.setIcon
         });
 
@@ -60,12 +60,19 @@ mgu.run({
         client.start();
 
         var vcSub = null;
+        var wasPowerOff = false;
         if (signals && typeof signals.watch === 'function') {
             signals.watch('de.bmw.infrastructure.VehicleCondition', '1', {
                 VehicleCondition: function (v) {
                     if (isPowerOffCondition(v)) {
-                        log.info('VehicleCondition indicates standby/off; stopping active session');
+                        var hadSession = typeof ctrl.hasActiveSession === 'function' ? ctrl.hasActiveSession() : false;
+                        if (!wasPowerOff || hadSession) {
+                            log.info('VehicleCondition indicates standby/off; stopping active session');
+                        }
+                        wasPowerOff = true;
                         ctrl.onVehicleSleep();
+                    } else {
+                        wasPowerOff = false;
                     }
                 }
             }, log).then(function (sub) {
