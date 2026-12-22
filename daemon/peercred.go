@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 )
+
+var errFileNotFound = errors.New("file not found")
 
 const (
 	aclTagUserObj  uint16 = 0x01
@@ -171,7 +174,10 @@ func (r *PeerResolver) OpenReadableFile(peer PeerIdentity, requestedPath string,
 	if peer.UID == 0 {
 		f, err := os.Open(abs)
 		if err != nil {
-			return nil, "", nil, fmt.Errorf("file not found: %w", err)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, "", nil, fmt.Errorf("%w: %v", errFileNotFound, err)
+			}
+			return nil, "", nil, fmt.Errorf("open file: %w", err)
 		}
 		info, err := f.Stat()
 		if err != nil {
@@ -192,6 +198,10 @@ func (r *PeerResolver) OpenReadableFile(peer PeerIdentity, requestedPath string,
 	// Check 1: caller's own OAP data dir (confined via os.Root)
 	if f, canon, info, matched, err := openWithinRoot(r.AppDataDir(peer.UID), abs); matched {
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				dlog.Warnf("OpenReadableFile missing in app sandbox for app=%s uid=%d path=%q: %v", peer.AppID, peer.UID, abs, err)
+				return nil, "", nil, fmt.Errorf("%w: %v", errFileNotFound, err)
+			}
 			dlog.Warnf("OpenReadableFile denied in app sandbox for app=%s uid=%d path=%q: %v", peer.AppID, peer.UID, abs, err)
 			return nil, "", nil, err
 		}
@@ -223,6 +233,10 @@ func (r *PeerResolver) OpenReadableFile(peer PeerIdentity, requestedPath string,
 	if allowUSB {
 		if f, canon, info, matched, err := openWithinRoot(usbRoot, abs); matched {
 			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					dlog.Warnf("OpenReadableFile missing in USB sandbox for app=%s uid=%d path=%q: %v", peer.AppID, peer.UID, abs, err)
+					return nil, "", nil, fmt.Errorf("%w: %v", errFileNotFound, err)
+				}
 				dlog.Warnf("OpenReadableFile denied in USB sandbox for app=%s uid=%d path=%q: %v", peer.AppID, peer.UID, abs, err)
 				return nil, "", nil, err
 			}

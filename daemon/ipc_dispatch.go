@@ -2,11 +2,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+func openReadableFileErrorResponse(err error) IPCResponse {
+	if errors.Is(err, errFileNotFound) {
+		return IPCResponse{OK: false, Status: 404, Code: "file_not_found", Error: err.Error()}
+	}
+	return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: err.Error()}
+}
 
 func isDebugAuthorized(peer PeerIdentity) bool {
 	return peer.UID == 0 || peer.AppID == "localsend"
@@ -151,7 +159,7 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 		}
 		f, realPath, info, err := d.resolver.OpenReadableFile(c.peer, req.Path, true)
 		if err != nil {
-			return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: err.Error()}
+			return openReadableFileErrorResponse(err)
 		}
 		name := filepath.Base(realPath)
 		if strings.TrimSpace(req.Title) != "" {
@@ -182,7 +190,7 @@ func (d *Daemon) dispatch(c *ipcClient, req IPCRequest) IPCResponse {
 			f, realPath, info, err := d.resolver.OpenReadableFile(c.peer, item.Path, true)
 			if err != nil {
 				closeSendSpecs(specs)
-				return IPCResponse{OK: false, Status: 403, Code: "forbidden", Error: err.Error()}
+				return openReadableFileErrorResponse(err)
 			}
 			if _, dup := seen[realPath]; dup {
 				_ = f.Close()

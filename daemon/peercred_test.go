@@ -248,3 +248,44 @@ func TestSharedRootsPosixDACAndACL(t *testing.T) {
 		t.Fatalf("expected ACL_OTHER 0 to deny read")
 	}
 }
+
+func TestSendFileMissingSandboxVsForbiddenCodes(t *testing.T) {
+	mn := newMemNet()
+	dir := t.TempDir()
+	d, cleanup := startTestDaemon(t, dir, &spyFirewall{}, mn, 54083, 0, nil)
+	defer cleanup()
+
+	peerA := PeerIdentity{UID: 12301, GID: 12301, AppID: "localsend"}
+	conn := newTestRPCClientAs(t, d, peerA)
+	defer conn.Close()
+
+	// Missing file inside caller's own AppDataDir -> 404 file_not_found
+	missingOwn := filepath.Join(dir, "oap", "oap_12301", "data", "received", "gone.txt")
+	if r := conn.call(t, IPCRequest{Op: "send_file", PeerID: "PEER1", Path: missingOwn}); r.OK || r.Status != 404 || r.Code != "file_not_found" {
+		t.Fatalf("expected 404 file_not_found for missing file in AppDataDir, got %+v", r)
+	}
+
+	// Missing file inside USBRoot -> 404 file_not_found
+	_ = os.MkdirAll(filepath.Join(dir, "usb"), 0o755)
+	missingUSB := filepath.Join(dir, "usb", "BMW_USB", "unplugged.gpx")
+	if r := conn.call(t, IPCRequest{Op: "send_file", PeerID: "PEER1", Path: missingUSB}); r.OK || r.Status != 404 || r.Code != "file_not_found" {
+		t.Fatalf("expected 404 file_not_found for missing file in USBRoot, got %+v", r)
+	}
+
+	// Missing file in /tmp -> 403 forbidden (no cross-app existence probing in /tmp)
+	missingTmp := filepath.Join("/tmp", "mgu_localsend_nonexistent_probe_test_file.txt")
+	if r := conn.call(t, IPCRequest{Op: "send_file", PeerID: "PEER1", Path: missingTmp}); r.OK || r.Status != 403 || r.Code != "forbidden" {
+		t.Fatalf("expected 403 forbidden for missing file in /tmp, got %+v", r)
+	}
+
+	// Missing file in another app's data dir -> 403 forbidden
+	missingOther := filepath.Join(dir, "oap", "oap_12399", "data", "secret.txt")
+	if r := conn.call(t, IPCRequest{Op: "send_file", PeerID: "PEER1", Path: missingOther}); r.OK || r.Status != 403 || r.Code != "forbidden" {
+		t.Fatalf("expected 403 forbidden for missing file in other app data dir, got %+v", r)
+	}
+
+	// send_multiple_files also returns 404 file_not_found for missing file in AppDataDir
+	if r := conn.call(t, IPCRequest{Op: "send_multiple_files", PeerID: "PEER1", Files: []IPCFileSpec{{Path: missingOwn}}}); r.OK || r.Status != 404 || r.Code != "file_not_found" {
+		t.Fatalf("expected 404 file_not_found for send_multiple_files missing AppDataDir file, got %+v", r)
+	}
+}

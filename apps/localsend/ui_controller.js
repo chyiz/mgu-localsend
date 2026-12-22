@@ -518,6 +518,7 @@ LocalSendUIController.prototype.onVehicleSleep = function () {
             this.client.stopDiscovery().catch(function () {});
         }
     }
+    this.render();
 };
 
 LocalSendUIController.prototype.render = function () {

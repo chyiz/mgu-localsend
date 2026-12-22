@@ -635,7 +635,44 @@ async function run() {
         });
         assert.strictEqual(fs.existsSync(tempLogPath), false, 'temp diagnostic log must be cleaned up after send');
         assert.strictEqual(ctrl.sendSelection, null);
-        ok('Diagnostic logging toggle and Send Diagnostic Log bundle + cleanup work');
+
+        // Vehicle sleep while diagnostic log is selected unlinks temp log AND clears stale sendSelection
+        await ui.click('TB_SETTINGS');
+        await ui.click('SET_DIAG');
+        await ui.click('BTN_DIAG_SEND_LOG');
+        assert.strictEqual(ctrl.activeTab, 'send');
+        var sleepTempLogPath = ctrl.sendSelection && ctrl.sendSelection.path;
+        assert.ok(sleepTempLogPath && fs.existsSync(sleepTempLogPath));
+        ctrl.onVehicleSleep();
+        assert.strictEqual(fs.existsSync(sleepTempLogPath), false, 'onVehicleSleep must unlink temp diagnostic log');
+        assert.strictEqual(ctrl.sendSelection, null, 'onVehicleSleep must clear stale temp diagnostic log selection');
+        assert.strictEqual(ui.vis.SND_SELECTED, false);
+
+        // Sending a file that disappeared (file_not_found) clears stale sendSelection, while peer_unavailable keeps it
+        var origSendFile = client.sendFile.bind(client);
+        ctrl.sendSelection = { path: '/media/BMW_USB/gone.gpx', name: 'gone.gpx', size: 12, sourceLabel: 'USB Drive' };
+        client.pushState({
+            peers: [{ id: 'PEER1', alias: 'Clean Lemon', deviceModel: 'iPhone', deviceType: 'mobile', protocol: 'https', trusted: true }]
+        });
+        client.sendFile = function () {
+            var e = new Error('peer gone');
+            e.status = 404;
+            e.code = 'peer_unavailable';
+            return Promise.reject(e);
+        };
+        await ui.click('SND_PEER_0');
+        assert.ok(ctrl.sendSelection && ctrl.sendSelection.name === 'gone.gpx', 'peer_unavailable must preserve sendSelection');
+        client.sendFile = function () {
+            var e = new Error('file not found');
+            e.status = 404;
+            e.code = 'file_not_found';
+            return Promise.reject(e);
+        };
+        await ui.click('SND_PEER_0');
+        assert.strictEqual(ctrl.sendSelection, null, 'file_not_found must clear stale sendSelection');
+        assert.strictEqual(ui.texts.SND_TR_STATUS, 'This file is no longer available.');
+        client.sendFile = origSendFile;
+        ok('Diagnostic logging toggle, Send Diagnostic Log cleanup on sleep, and file_not_found recovery work');
 
         // 7c. Older incompatible daemon (without apiVersion and version < 0.3.0) prompts update and refuses incompatible RPCs
         await ui.click('TB_RECEIVE');

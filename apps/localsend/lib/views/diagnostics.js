@@ -53,9 +53,15 @@ module.exports = {
     },
 
     _cleanupDiagLogTemp: function () {
-        if (!this._diagLogTempPath) return;
-        try { fs.unlinkSync(this._diagLogTempPath); } catch (e) {}
-        this._diagLogTempPath = '';
+        var prevPath = this._diagLogTempPath;
+        if (prevPath) {
+            try { fs.unlinkSync(prevPath); } catch (e) {}
+            this._diagLogTempPath = '';
+        }
+        if (this.sendSelection && this.sendSelection.isTempLog &&
+            (!prevPath || !this.sendSelection.path || this.sendSelection.path === prevPath)) {
+            this.sendSelection = null;
+        }
     },
 
     _readLocalAppLogTail: function (maxBytes) {

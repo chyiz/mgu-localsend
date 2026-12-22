@@ -74,6 +74,10 @@ module.exports = {
             self.renderMain();
         }).catch(function (err) {
             self.ownOutboundSend = false;
+            if (err && err.code === 'file_not_found' &&
+                self.sendSelection && self.sendSelection.path === sel.path) {
+                self.sendSelection = null;
+            }
             self.log.warn('sendFile failed: ' + (err && err.message || err) + (err && err.status ? ' status=' + err.status : ''));
             self.setSendNotice(friendlyError(err));
             self.renderMain();
