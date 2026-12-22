@@ -4,13 +4,21 @@
 
 # MGU LocalSend
 
-**Two-way local Wi-Fi file sharing between your phone or laptop and BMW iDrive 7 — no cloud, no USB cable, zero standby battery drain**
+**Shared two-way local Wi-Fi file transfer service for BMW iDrive apps — no cloud, no QR-code web uploads, no USB cable, zero standby battery drain**
 
 ![Target: BMW iDrive 7 / MGU](https://img.shields.io/badge/target-BMW%20iDrive%207%20%7C%20MGU-2563eb?style=flat-square)
 ![Protocol: LocalSend v2.2](https://img.shields.io/badge/protocol-LocalSend%20v2.2-14b8a6?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/license-MIT-2563eb?style=flat-square)
 
 </div>
+
+**What this project is for:** The main purpose of this project is the shared **MGU LocalSend Service** (`mgu-localsend`), so other BMW iDrive apps can integrate direct two-way wireless file transfers over car Wi-Fi and replace QR-code web upload workflows.
+
+On its own, the standalone **MGU LocalSend** app (`localsend`) is not particularly useful for everyday file management — it primarily serves as a **proof of concept / reference client** and a **settings & debugging tool** for the LocalSend service (testing transfers, renaming the car, managing trusted devices, and exporting diagnostic logs).
+
+For more practical day-to-day apps built on top of **MGU LocalSend Service**, check out:
+- **[Dashcam Sender](https://github.com/chyiz/idrive7-dashcam-sender)** — Browse, play, convert, and wirelessly export BMW Drive Recorder videos straight to your phone.
+- **[Picture Frame](https://github.com/chyiz/idrive7-picture-frame)** — Turn your iDrive display into a full-screen photo frame and send photos from your phone wirelessly.
 
 > **Unofficial Client:** MGU LocalSend is an independent, unofficial open-source client implementing the LocalSend protocol (v2.2) for BMW iDrive. It is not affiliated with or endorsed by the official LocalSend project.
 >
@@ -33,9 +41,9 @@
 2. Open **MGU Store** on iDrive and go to **Settings → Add source**.
 3. Enter `chyiz/mgu-apps` and select **Releases** as the channel.
 4. Go to the **Store** tab (or tap **Settings → Check now**):
-   - Install **MGU LocalSend** (`localsend`) — MGU Store automatically installs **MGU LocalSend Service** (`mgu-localsend`) alongside it.
-   - *(If you only want wireless sharing inside other apps such as Dashcam Sender without the standalone app, install **MGU LocalSend Service** on its own.)*
-5. Launch **MGU LocalSend** from the BMW Apps menu whenever you want to send or receive files.
+   - **If you only want wireless sharing inside other apps** (such as [Dashcam Sender](https://github.com/chyiz/idrive7-dashcam-sender) or [Picture Frame](https://github.com/chyiz/idrive7-picture-frame)), install **MGU LocalSend Service** (`mgu-localsend`) on its own — or let MGU Store install it automatically with those apps.
+   - **If you want to test transfers directly, adjust car name/settings, or collect service diagnostic logs**, install the standalone **MGU LocalSend** app (`localsend`) — MGU Store automatically installs **MGU LocalSend Service** alongside it.
+5. Launch **MGU LocalSend** from the BMW Apps menu whenever you want to test transfers or debug the service.
 
 ### Option B: Offline USB Stick
 
@@ -48,9 +56,9 @@
 
 ---
 
-## How to Use
+## Using the Standalone App (Proof of Concept & Service Debugging)
 
-Connect your phone or laptop to the car's Wi-Fi (or Wireless CarPlay), open **LocalSend** on your device, and open **MGU LocalSend** on iDrive. Use the vertical toolbar on the right to switch between **Receive**, **Send**, and **Settings**.
+The standalone **MGU LocalSend** app lets you test two-way transfers directly, configure your car name and trusted devices, and collect diagnostic logs for **MGU LocalSend Service**. Connect your phone or laptop to the car's Wi-Fi (or Wireless CarPlay), open **LocalSend** on your device, and open **MGU LocalSend** on iDrive. Use the vertical toolbar on the right to switch between **Receive**, **Send**, and **Settings**.
 
 ### 1. Receive Files from Your Phone or Laptop
 
@@ -106,7 +114,7 @@ Open **Received Files** from the **Receive** tab and select any item to inspect 
 - **Explicit trust choices:** Incoming transfers prompt with **Accept Once**, **Accept & Trust**, or **Decline**. Optional **Auto-Accept Trusted Devices** can be toggled in **Settings** for devices you explicitly trusted.
 - **Background transfer continuation:** Once an inbound or outbound transfer is underway, you can switch to BMW Navigation while the active transfer completes in the background.
 - **Native BMW iDrive 7 experience:** Built with BMW's side toolbar (**Receive**, **Send**, **Settings**), modal transfer popups, USB folder browser, random car name generator, **Session Diagnostics**, and **About** credits.
-- **Shared wireless transfer service for other iDrive apps:** Includes a zero-dependency client (`client/mgu_localsend_client.js`) so apps like [Dashcam Sender](https://github.com/chyiz/idrive7-dashcam-sender) can send or receive files wirelessly whenever **MGU LocalSend Service** is installed.
+- **Shared wireless transfer service for other iDrive apps:** Includes a zero-dependency client (`client/mgu_localsend_client.js`) so other iDrive apps — such as [Dashcam Sender](https://github.com/chyiz/idrive7-dashcam-sender) and [Picture Frame](https://github.com/chyiz/idrive7-picture-frame) — can replace QR-code web uploads with direct wireless sending and receiving whenever **MGU LocalSend Service** is installed.
 
 ---
 
