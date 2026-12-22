@@ -1,29 +1,138 @@
-# MGU LocalSend (`mgu-localsend`)
+<div align="center">
+
+<img src="docs/images/icon.png" alt="MGU LocalSend icon" width="96" height="96" />
+
+# MGU LocalSend
+
+**Two-way local Wi-Fi file sharing between your phone or laptop and BMW iDrive 7 — no cloud, no USB cable, zero standby battery drain**
+
+![Target: BMW iDrive 7 / MGU](https://img.shields.io/badge/target-BMW%20iDrive%207%20%7C%20MGU-2563eb?style=flat-square)
+![Protocol: LocalSend v2.2](https://img.shields.io/badge/protocol-LocalSend%20v2.2-14b8a6?style=flat-square)
+![License: MIT](https://img.shields.io/badge/license-MIT-2563eb?style=flat-square)
+
+</div>
 
 > **Unofficial Client:** MGU LocalSend is an independent, unofficial open-source client implementing the LocalSend protocol (v2.2) for BMW iDrive. It is not affiliated with or endorsed by the official LocalSend project.
 >
 > **Trademark Notice:** BMW and iDrive are trademarks of BMW AG. This project is not affiliated with or endorsed by BMW AG.
 
-Two-way local Wi-Fi file sharing between your iPhone, Android phone, Mac, or PC and your BMW iDrive 7 head unit—over the car's own Wi-Fi connection (including active Wireless CarPlay), with no cloud account, no extra hardware, and zero standby battery drain.
+---
+
+## Installation
+
+### Requirements
+
+- **BMW head unit:** BMW MGU with **[MGU Store](https://github.com/robertnisipeanu/mgu-store)** installed:
+  - **MGU LocalSend** standalone app (`localsend`): **iDrive 7**
+  - **MGU LocalSend Service** background tool (`mgu-localsend`): **iDrive 7** and **iDrive 8**
+- **Phone or laptop:** The official [LocalSend](https://localsend.org) app connected to your car's Wi-Fi network (including active Wireless CarPlay), with **Encryption enabled** (default) and **default port `53317`**.
+
+### Option A: Wireless via MGU Store (Recommended)
+
+1. Make sure **[MGU Store](https://github.com/robertnisipeanu/mgu-store)** is installed and your car has internet access (phone hotspot, Wi-Fi, or LTE uplink).
+2. Open **MGU Store** on iDrive and go to **Settings → Add source**.
+3. Enter `chyiz/mgu-apps` and select **Releases** as the channel.
+4. Go to the **Store** tab (or tap **Settings → Check now**):
+   - Install **MGU LocalSend** (`localsend`) — MGU Store automatically installs **MGU LocalSend Service** (`mgu-localsend`) alongside it.
+   - *(If you only want wireless sharing inside other apps such as Dashcam Sender without the standalone app, install **MGU LocalSend Service** on its own.)*
+5. Launch **MGU LocalSend** from the BMW Apps menu whenever you want to send or receive files.
+
+### Option B: Offline USB Stick
+
+1. Download the release assets from [`chyiz/mgu-apps` Releases](https://github.com/chyiz/mgu-apps/releases):
+   - `catalog.json` and `localsend.png` from the **`catalog`** release.
+   - `mgu-localsend@<version>.tgz` from the latest **`mgu-localsend@*`** release.
+   - `localsend@<version>.tgz` from the latest **`localsend@*`** release.
+2. Copy those files onto a FAT32/exFAT USB stick inside `mgu-repo/mgu-apps/`.
+3. Plug the USB stick into your BMW and install from **MGU Store → USB**.
+
+---
+
+## How to Use
+
+Connect your phone or laptop to the car's Wi-Fi (or Wireless CarPlay), open **LocalSend** on your device, and open **MGU LocalSend** on iDrive. Use the vertical toolbar on the right to switch between **Receive**, **Send**, and **Settings**.
+
+### 1. Receive Files from Your Phone or Laptop
+
+1. On the **Receive** tab, tap **Start Receiving**. Your car becomes discoverable under its friendly car name (for example, *Calm Cedar*) and automatically goes offline again when the countdown expires (`3`, `5`, or `10` minutes in **Settings**).
+2. In LocalSend on your phone or laptop, pick the files you want to send and select your car's name.
+
+<p align="center">
+  <img src="docs/images/receive.png" alt="MGU LocalSend Receive tab on BMW iDrive 7" width="100%" />
+  <br />
+  <em><strong>Receive tab:</strong> On-demand discoverable window with live auto-off countdown, car name, and quick access to Received Files.</em>
+</p>
+
+3. Confirm the transfer on your iDrive screen with **Accept Once**, **Accept & Trust**, or **Decline**. Once accepted and transferring, you can switch to Navigation while the transfer finishes in the background.
+
+<p align="center">
+  <img src="docs/images/incoming-popup.png" alt="MGU LocalSend Incoming Transfer approval popup" width="100%" />
+  <br />
+  <em><strong>Incoming Transfer popup:</strong> Review sender, file count, size, and filenames, then choose <strong>Accept Once</strong>, <strong>Accept &amp; Trust</strong>, or <strong>Decline</strong>.</em>
+</p>
+
+### 2. Send Files from Your Car to a Phone or Laptop
+
+1. Switch to the **Send** tab in the right-hand toolbar. Your car starts searching for nearby LocalSend devices automatically.
+2. Choose **Select from USB Drive** to browse folders on a connected USB stick, or **Select from Received Files** to pick a file already saved on the car.
+3. Select your phone or laptop under **Nearby Devices** to send immediately, and accept the transfer on your phone.
+
+<p align="center">
+  <img src="docs/images/send.png" alt="MGU LocalSend Send tab on BMW iDrive 7" width="100%" />
+  <br />
+  <em><strong>Send tab:</strong> Pick a file from a USB drive or Received Files, then tap a nearby phone or laptop to send it over car Wi-Fi.</em>
+</p>
+
+### 3. Copy Received Files to USB or Manage Storage
+
+Open **Received Files** from the **Receive** tab and select any item to inspect its details, copy it to `LocalSend/` on an inserted USB drive, forward it to another device, or remove it from the car.
+
+<p align="center">
+  <img src="docs/images/file-details.png" alt="MGU LocalSend File Details screen" width="100%" />
+  <br />
+  <em><strong>File Details:</strong> Copy received files straight to an inserted USB drive, forward them to another device, or delete them with two-tap confirmation.</em>
+</p>
 
 ---
 
 ## Features
 
-- **Two-way wireless transfers:** Send files from LocalSend on your phone or laptop directly to your BMW, and send files from your BMW (USB drive files or received files) straight back to your phone.
-- **Per-app isolated folders & trust:** Each iDrive app that receives files over LocalSend saves directly into its own private app data folder with its own trusted-device list—never into a shared cross-app folder.
-- **Explicit trust choices:** Incoming transfers prompt with **Accept Once**, **Accept & Trust**, or **Decline**, so one-off transfers never add a device to your trusted list unless you choose to.
-- **Background transfer continuation:** Once an upload or download is accepted and underway, you can switch to BMW Navigation while the active transfer finishes in the background.
+- **Two-way wireless transfers:** Send files from LocalSend on your iPhone, Android phone, Mac, or PC to your BMW, and send files from a USB drive or Received Files back to your phone over car Wi-Fi (including Wireless CarPlay).
 - **On-demand & battery-safe:**
-  - Zero background process at boot (socket-activated on demand and auto-exits when idle).
-  - Receiving is **off by default** and turns on only when you tap **Start Receiving** (`3 / 5 / 10` minutes, default `5` minutes) or open **Send** to discover nearby devices.
-  - Stops automatically when you leave an idle session, tap **Stop Receiving**, finish a background transfer, or turn off the car.
-- **Native BMW iDrive 7 layout:** Uses BMW's native side toolbar (**Receive**, **Send**, **Settings**) paired with an interactive main pane, modal **Incoming Transfer** popups, **File Details** (with **Copy to USB Drive**, **Send to Device**, and two-tap **Delete**), a **USB Drive** folder browser, random car names, **Session Diagnostics**, and an **About** screen.
-- **Optional wireless sharing for any iDrive app:** Ships a single-file zero-dependency client (`client/mgu_localsend_client.js`) so other BMW iDrive apps (dashcam exporters, driving telemetry recorders, picture frames) can send or receive files over LocalSend whenever **MGU LocalSend Service** is installed—without requiring users to install the standalone MGU LocalSend app.
+  - Zero background process at boot — the service starts only when an app connects and exits automatically when idle.
+  - Receiving is **off by default** and activates only for a timed window (`3 / 5 / 10` minutes, default `5` minutes).
+  - Shuts down automatically when you tap **Stop Receiving**, leave an idle session, finish a background transfer, or turn off the car.
+- **Per-app isolated folders & trust:** Every iDrive app using LocalSend saves incoming files exclusively into its own private storage folder and keeps its own trusted-device list.
+- **Explicit trust choices:** Incoming transfers prompt with **Accept Once**, **Accept & Trust**, or **Decline**. Optional **Auto-Accept Trusted Devices** can be toggled in **Settings** for devices you explicitly trusted.
+- **Background transfer continuation:** Once an inbound or outbound transfer is underway, you can switch to BMW Navigation while the active transfer completes in the background.
+- **Native BMW iDrive 7 experience:** Built with BMW's side toolbar (**Receive**, **Send**, **Settings**), modal transfer popups, USB folder browser, random car name generator, **Session Diagnostics**, and **About** credits.
+- **Shared wireless transfer service for other iDrive apps:** Includes a zero-dependency client (`client/mgu_localsend_client.js`) so apps like [Dashcam Sender](https://github.com/chyiz/idrive7-dashcam-sender) can send or receive files wirelessly whenever **MGU LocalSend Service** is installed.
 
 ---
 
-## Architecture
+## Limitations
+
+- **English-only interface:** The standalone iDrive 7 app is currently available in English only.
+- **Single transfer at a time:** One active inbound or outbound transfer runs at a time across apps; starting another while one is active waits or reports busy.
+- **Default port `53317`:** LocalSend on your phone or laptop must use the default port (`53317`) with **Encryption** enabled.
+- **Transfer limits:** Batches are capped at 64 files and individual files are capped at the receiving app's configured limit (default 512 MiB, hard ceiling 4 GiB, plus available storage headroom on the car).
+
+---
+
+## Troubleshooting
+
+- **Phone cannot see the car (or car cannot see the phone):**
+  - Confirm your phone or laptop is connected to the car's Wi-Fi (or Wireless CarPlay) and LocalSend is open in the foreground.
+  - On iOS, ensure **Local Network** permission is allowed for LocalSend.
+  - Verify LocalSend on your phone uses default port **`53317`** and has **Encryption** turned on.
+- **Collecting diagnostic logs:**
+  - Open **Settings → Session Diagnostics** in MGU LocalSend.
+  - Enable **Diagnostic Logging**, reproduce the issue, and tap **Send Diagnostic Log** to send a combined troubleshooting log straight to your phone.
+  - If another app left a transfer session active, use **Reset Active Session** (press twice) on the same screen.
+
+---
+
+## Architecture & Security
 
 ```text
 +-----------------------------------+      +------------------------------------+
@@ -52,56 +161,12 @@ Two-way local Wi-Fi file sharing between your iPhone, Android phone, Mac, or PC 
                   +-------------------------------------------+
 ```
 
----
-
-## Install & Requirements
-
-### Requirements
-
-- **Head unit:** BMW MGU head unit with MGU Store installed:
-  - Standalone app (`localsend`): **iDrive 7**
-  - Background service tool (`mgu-localsend`): **iDrive 7** and **iDrive 8**
-- **Phone or laptop:** Official LocalSend app (v2 protocol) connected to the car's Wi-Fi network (including Wireless CarPlay) with **Encryption enabled** (default) and **default port `53317`**.
-
-### Installation (via MGU Store)
-
-1. Open **MGU Store** on your BMW or web interface.
-2. Install **MGU LocalSend Service** (`mgu-localsend`).
-3. Install **MGU LocalSend** (`localsend`) if you want the standalone iDrive 7 app.
-4. Open **MGU LocalSend** from the BMW Apps menu when you want to send or receive files.
-
----
-
-## Security Model
-
 - **Kernel-identified app sandboxes:** Connecting apps are authenticated by the kernel (`SO_PEERCRED` / `SO_PEERGROUPS`). Each app receives files strictly inside its own `os.Root`-confined data folder and maintains its own trusted-device list. Outbound files are validated and opened once via `os.Root` and uploaded from the pinned file descriptor.
-- **Untrusted wireless peers:** Devices on car Wi-Fi cannot upload unless an app explicitly opens a timed Receive window and you choose **Accept Once** or **Accept & Trust** (or you enable **Auto-Accept Trusted Devices** for previously trusted fingerprints).
+- **Untrusted wireless peers:** Devices on car Wi-Fi cannot upload unless an app explicitly opens a timed Receive window and you choose **Accept Once** or **Accept & Trust** (or enable **Auto-Accept Trusted Devices** for previously trusted fingerprints).
 - **Encrypted & pinned transfers:** Outbound sends require HTTPS with TLS certificate fingerprint pinning; protocol downgrade from HTTPS to HTTP and unverified peer IP replacement are rejected.
 - **On-demand firewall & service sandboxing:** Temporary `wlan_bridge` nftables rules are added only while a session is active and removed on idle exit, car power-down, or crash (`ExecStopPost`). The service runs under strict systemd sandboxing (`ProtectSystem=strict`, `NoNewPrivileges=yes`, minimal 4-capability bounding set).
 
 See [SECURITY.md](SECURITY.md) for the full threat model and private vulnerability reporting, and [docs/IPC.md](docs/IPC.md) for the wire protocol specification.
-
----
-
-## Limitations
-
-- **English-only interface:** The standalone iDrive 7 app UI is currently available in English only.
-- **Single transfer at a time:** One active inbound or outbound transfer runs at a time across apps; starting another transfer while one is active waits or reports busy.
-- **Default port `53317`:** Firewall rules are scoped to LocalSend's default port `53317` on `wlan_bridge`. Custom LocalSend ports on the phone are not supported.
-- **Transfer limits:** Batches are capped at 64 files and individual files are capped at the receiving app's configured limit (default 512 MiB, hard ceiling 4 GiB, plus available storage headroom on the head unit).
-
----
-
-## Troubleshooting
-
-- **Phone cannot see the car (or car cannot see the phone):**
-  - Confirm your phone or laptop is connected to the car's Wi-Fi (or Wireless CarPlay) and LocalSend is open in the foreground.
-  - On iOS, ensure **Local Network** permission is allowed for LocalSend.
-  - Check that LocalSend on your phone uses the default port (`53317`) and **Encryption** is turned on.
-- **Collecting logs:**
-  - Open **Settings → Session Diagnostics** in MGU LocalSend.
-  - Enable **Diagnostic Logging**, reproduce the issue, and tap **Send Diagnostic Log** to send a combined app + service troubleshooting log straight to your phone.
-  - If another app left a session active, use **Reset Active Session** (press twice) on the same screen.
 
 ---
 
@@ -180,7 +245,7 @@ client.on('transfer_done', function (ev) {
 - **Custom listener & history control:** `SetListener` (binding strictly to the active car Wi-Fi IP/port) and history sentinel support for headless deployments.
 - **Pinned file-descriptor uploads & typed HTTP errors:** `send.WithSources` (streaming from already-validated `io.ReadSeeker` / `*os.File` descriptors) and `*send.HTTPStatusError` for reliable status classification.
 - **Session-linked cancellation:** `CreateSessionWithID`, `SessionContext`, `CancelSession`, and `TypeTransferCancelled` events so cancelling an inbound transfer immediately aborts in-flight `/upload` streams.
-- **Headless build tag (`-tags headless`):** Gates terminal UI libraries (`charmbracelet/*`, `atotto/clipboard`, `vbauerster/mpb`) behind `!headless`, shrinking the stripped `linux/amd64` service binary from ~12 MB to ~11 MB (~4.6 MB packed) with zero TUI dependencies linked.
+- **Headless build tag (`-tags headless`):** Gates terminal UI libraries (`charmbracelet/*`, `atotto/clipboard`, `vbauerster/mpb`) behind `!headless`, shrinking the stripped `linux/amd64` service binary with zero TUI dependencies linked.
 
 We plan to contribute the generalizable headless, fd-source, cancellation, and build-tag improvements back to upstream `bethropolis/localgo`.
 
