@@ -208,24 +208,7 @@ func (r *PeerResolver) OpenReadableFile(peer PeerIdentity, requestedPath string,
 		return f, canon, info, nil
 	}
 
-	// Check 2: file in /tmp or /dev/shm owned by caller's UID (verified via f.Stat() on open fd)
-	for _, tmpRoot := range []string{"/tmp", "/dev/shm"} {
-		if f, canon, info, matched, err := openWithinRoot(tmpRoot, abs); matched {
-			if err != nil {
-				dlog.Warnf("OpenReadableFile denied in tmp sandbox for app=%s uid=%d path=%q: %v", peer.AppID, peer.UID, abs, err)
-				return nil, "", nil, err
-			}
-			if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) == peer.UID {
-				return f, canon, info, nil
-			}
-			_ = f.Close()
-			// Fall through only if path is also inside a SharedRoot (e.g. unit tests under /tmp);
-			// otherwise deny outside sandbox below.
-			break
-		}
-	}
-
-	// Check 3: USB drive under USBRoot (read-only, confined via os.Root)
+	// Check 2: USB drive under USBRoot (read-only, confined via os.Root)
 	usbRoot := r.USBRoot
 	if usbRoot == "" {
 		usbRoot = "/media"
@@ -241,6 +224,23 @@ func (r *PeerResolver) OpenReadableFile(peer PeerIdentity, requestedPath string,
 				return nil, "", nil, err
 			}
 			return f, canon, info, nil
+		}
+	}
+
+	// Check 3: file in /tmp or /dev/shm owned by caller's UID (verified via f.Stat() on open fd)
+	for _, tmpRoot := range []string{"/tmp", "/dev/shm"} {
+		if f, canon, info, matched, err := openWithinRoot(tmpRoot, abs); matched {
+			if err != nil {
+				dlog.Warnf("OpenReadableFile denied in tmp sandbox for app=%s uid=%d path=%q: %v", peer.AppID, peer.UID, abs, err)
+				return nil, "", nil, err
+			}
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) == peer.UID {
+				return f, canon, info, nil
+			}
+			_ = f.Close()
+			// Fall through only if path is also inside a SharedRoot (e.g. unit tests under /tmp);
+			// otherwise deny outside sandbox below.
+			break
 		}
 	}
 
