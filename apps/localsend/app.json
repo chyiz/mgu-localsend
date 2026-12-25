@@ -2,7 +2,7 @@
   "id": "localsend",
   "title": "MGU LocalSend",
   "description": "Unofficial LocalSend-compatible two-way wireless file sharing between your phone or laptop and BMW iDrive over car Wi-Fi",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "startType": "manually",
   "license": "MIT",
   "vendor": "chyiz",
