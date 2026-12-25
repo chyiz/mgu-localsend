@@ -8,7 +8,6 @@ var helpers = require('../ui_helpers');
 var formatBytes = helpers.formatBytes;
 var formatCountdown = helpers.formatCountdown;
 var formatTimerLabel = helpers.formatTimerLabel;
-var friendlyError = helpers.friendlyError;
 
 module.exports = {
     handleIncomingStateChange: function (st) {
@@ -39,13 +38,18 @@ module.exports = {
                 }
                 this.refreshLocalStorage();
                 var count = (ev.files && ev.files.length) || tr.filesDone || 1;
-                var firstFile = (ev.files && ev.files[0] && ev.files[0].fileName) || tr.currentFile || 'file';
+                var firstFile = (ev.files && ev.files[0] && ev.files[0].fileName) || tr.currentFile || this.t('common.file', 'file');
                 var msg = count === 1
-                    ? 'Saved ' + firstFile + ' to Received Files'
-                    : 'Saved ' + count + ' files to Received Files';
+                    ? this.t('rcv.savedOne', 'Saved {0} to Received Files', firstFile)
+                    : this.t('rcv.savedMany', 'Saved {0} files to Received Files', count);
                 this.log.info('Receive complete: count=' + count + ' bytes=' + (tr.bytesTotal || 0) + ' from=' + (tr.peerAlias || 'device'));
                 this.setReceiveNotice(msg);
-                this.showStatusPopup(count > 1 ? 'Files Received' : 'File Received', msg);
+                this.showStatusPopup(
+                    count > 1
+                        ? this.t('rcv.popup.filesReceived', 'Files Received')
+                        : this.t('rcv.popup.fileReceived', 'File Received'),
+                    msg
+                );
             } else if (tr.state === 'partial') {
                 if (Array.isArray(ev.files) && ev.files.length) {
                     this.files.recordDelivered(ev.files);
@@ -54,17 +58,17 @@ module.exports = {
                 var pDone = (ev.files && ev.files.length) || Number(tr.filesDone) || 0;
                 var pTotal = Number(tr.filesTotal) || pDone;
                 var pMsg = pDone > 0
-                    ? 'Saved ' + pDone + ' of ' + pTotal + ' files. Some files could not be received.'
-                    : friendlyError('partial');
+                    ? this.t('rcv.savedPartial', 'Saved {0} of {1} files. Some files could not be received.', pDone, pTotal)
+                    : this.errText('partial');
                 this.log.warn('Receive partial: done=' + pDone + '/' + pTotal + ' err=' + (tr.error || errCode));
                 this.setReceiveNotice(pMsg);
-                this.showStatusPopup('Transfer Partially Complete', pMsg);
+                this.showStatusPopup(this.t('rcv.popup.partial', 'Transfer Partially Complete'), pMsg);
             } else if (tr.state === 'cancelled') {
                 this.log.info('Receive cancelled');
-                this.setReceiveNotice('Transfer cancelled.');
+                this.setReceiveNotice(this.errText('cancelled'));
             } else if (tr.error || errCode) {
                 this.log.warn('Receive failed: code=' + errCode + ' detail=' + (tr.error || ''));
-                this.setReceiveNotice(friendlyError(errCode || 'delivery_failed'));
+                this.setReceiveNotice(this.errText(errCode || 'delivery_failed'));
             }
         } else if (tr.direction === 'out') {
             if (!this.ownOutboundSend) return;
@@ -80,18 +84,25 @@ module.exports = {
             }
             if (tr.state === 'done') {
                 var outCount = Number(tr.filesDone) || Number(tr.filesTotal) || 1;
+                var peerLabel = tr.peerAlias || this.t('common.device', 'device');
+                var fileLabel = tr.currentFile || this.t('common.file', 'file');
                 var okMsg = outCount > 1
-                    ? 'Sent ' + outCount + ' files to ' + (tr.peerAlias || 'device')
-                    : 'Sent ' + (tr.currentFile || 'file') + ' to ' + (tr.peerAlias || 'device');
+                    ? this.t('rcv.sentMany', 'Sent {0} files to {1}', outCount, peerLabel)
+                    : this.t('rcv.sentOne', 'Sent {0} to {1}', fileLabel, peerLabel);
                 this.log.info('Send complete: files=' + outCount + ' bytes=' + (tr.bytesTotal || 0) + ' to=' + (tr.peerAlias || 'device'));
                 this.setSendNotice(okMsg);
-                this.showStatusPopup(outCount > 1 ? 'Files Sent' : 'File Sent', okMsg);
+                this.showStatusPopup(
+                    outCount > 1
+                        ? this.t('rcv.popup.filesSent', 'Files Sent')
+                        : this.t('rcv.popup.fileSent', 'File Sent'),
+                    okMsg
+                );
             } else if (tr.state === 'cancelled') {
                 this.log.info('Send cancelled');
-                this.setSendNotice('Transfer cancelled.');
+                this.setSendNotice(this.errText('cancelled'));
             } else if (tr.error || errCode) {
                 this.log.warn('Send failed: code=' + errCode + ' detail=' + (tr.error || ''));
-                this.setSendNotice(friendlyError(errCode || 'peer_unreachable'));
+                this.setSendNotice(this.errText(errCode || 'peer_unreachable'));
             }
         }
         this.render();
@@ -100,12 +111,12 @@ module.exports = {
     onToggleReceive: function () {
         var self = this;
         if (!this.connected) {
-            this.setReceiveNotice('LocalSend Service is unavailable. Check MGU Store.');
+            this.setReceiveNotice(this.errText('service_unavailable'));
             this.renderMain();
             return Promise.resolve();
         }
         if (this.isDaemonIncompatible()) {
-            this.setReceiveNotice('Update MGU LocalSend Service in MGU Store to receive files.');
+            this.setReceiveNotice(this.t('rcv.notice.updateRequired', 'Update MGU LocalSend Service in MGU Store to receive files.'));
             this.renderMain();
             return Promise.resolve();
         }
@@ -118,12 +129,12 @@ module.exports = {
                 self.setReceiveNotice('');
                 self.render();
             }).catch(function (err) {
-                self.setReceiveNotice(friendlyError(err));
+                self.setReceiveNotice(self.errText(err));
                 self.render();
             });
         }
         if (st && st.busy) {
-            this.setReceiveNotice('Another transfer is in progress. Wait for it to finish and try again.');
+            this.setReceiveNotice(this.errText('busy'));
             this.renderMain();
             return Promise.resolve();
         }
@@ -140,7 +151,7 @@ module.exports = {
             self.receiveExplicitActive = false;
             self.receiveExpiresAtMs = 0;
             self.log.warn('startReceive failed: ' + (err && err.message || err));
-            self.setReceiveNotice(friendlyError(err));
+            self.setReceiveNotice(self.errText(err));
             self.render();
         });
     },
@@ -153,10 +164,10 @@ module.exports = {
         if (!pend) return Promise.resolve();
         var opts = accept ? { trust: !!trust } : undefined;
         return this.client.respondIncoming(pend.transferId, accept, opts).then(function () {
-            if (!accept) self.setReceiveNotice('Incoming transfer declined');
+            if (!accept) self.setReceiveNotice(self.t('rcv.notice.declined', 'Incoming transfer declined'));
             self.render();
         }).catch(function (err) {
-            self.setReceiveNotice(friendlyError(err));
+            self.setReceiveNotice(self.errText(err));
             self.render();
         });
     },
@@ -167,8 +178,8 @@ module.exports = {
         return this.client.cancelTransfer().then(function () {
             self.render();
         }).catch(function (err) {
-            if (self.activeTab === 'send') self.setSendNotice(friendlyError(err));
-            else self.setReceiveNotice(friendlyError(err));
+            if (self.activeTab === 'send') self.setSendNotice(self.errText(err));
+            else self.setReceiveNotice(self.errText(err));
             self.render();
         });
     },
@@ -196,85 +207,124 @@ module.exports = {
             return;
         }
 
-        ui.text('RCV_HDR', 'Receive');
+        this._setText('RCV_HDR', this.t('rcv.hdr', 'Receive'));
         if (!this.connected || !st) {
-            ui.text('RCV_STATUS', 'Service unavailable');
-            ui.text('RCV_HINT', 'Install or restart LocalSend Service in MGU Store to share files.');
-            ui.cells('BTN_TOGGLE_RCV', 0, { Text1stRow: 'Start Receiving', Text2ndRow: 'Service unavailable' });
+            this._setText('RCV_STATUS', this.t('rcv.status.unavailable', 'Service unavailable'));
+            this._setText('RCV_HINT', this.t('rcv.hint.unavailable', 'Install or restart LocalSend Service in MGU Store to share files.'));
+            this._setCells('BTN_TOGGLE_RCV', {
+                Text1stRow: this.t('rcv.btn.start', 'Start Receiving'),
+                Text2ndRow: this.t('rcv.btn.subUnavailable', 'Service unavailable')
+            });
             ui.visible('BTN_OPEN_INCOMING', false);
             ui.visible('BTN_CANCEL_RCV', false);
         } else if (this.isDaemonIncompatible()) {
-            ui.text('RCV_STATUS', 'Service update required');
-            ui.text('RCV_HINT', 'Update MGU LocalSend Service in MGU Store to receive files.');
-            ui.cells('BTN_TOGGLE_RCV', 0, { Text1stRow: 'Start Receiving', Text2ndRow: 'Update required in MGU Store' });
+            this._setText('RCV_STATUS', this.t('rcv.status.updateRequired', 'Service update required'));
+            this._setText('RCV_HINT', this.t('rcv.notice.updateRequired', 'Update MGU LocalSend Service in MGU Store to receive files.'));
+            this._setCells('BTN_TOGGLE_RCV', {
+                Text1stRow: this.t('rcv.btn.start', 'Start Receiving'),
+                Text2ndRow: this.t('rcv.btn.subUpdateRequired', 'Update required in MGU Store')
+            });
             ui.visible('BTN_OPEN_INCOMING', false);
             ui.visible('BTN_CANCEL_RCV', false);
         } else {
-            var alias = st.alias || 'My BMW';
-            var timerStr = formatTimerLabel(this.getAutoOffSec());
+            var lang = this.activeLang();
+            var alias = st.alias || this.t('common.myBmw', 'My BMW');
+            var timerStr = formatTimerLabel(this.getAutoOffSec(), lang);
             var isReceiving = !!(st.receiving && st.receiveOwner === 'self');
             var isDraining = !!(st.draining && st.receiveOwner === 'self');
 
             if (isReceiving) {
                 var remSec = this.getRemainingReceiveSec();
-                var cd = remSec > 0 ? ' (' + formatCountdown(remSec) + ' left)' : '';
-                ui.text('RCV_STATUS', 'Discoverable' + cd + '  -  Car name: ' + alias);
+                var statusTxt = remSec > 0
+                    ? this.t('rcv.status.discoverableCd', 'Discoverable ({0} left)  -  Car name: {1}', formatCountdown(remSec), alias)
+                    : this.t('rcv.status.discoverable', 'Discoverable  -  Car name: {0}', alias);
+                this._setText('RCV_STATUS', statusTxt);
                 if (incomingTr) {
-                    ui.text('RCV_HINT', 'Receiving ' + (incomingTr.currentFile || 'file') + ' from ' +
-                        (incomingTr.peerAlias || 'device') + ' (' + (incomingTr.percent || 0) + '%)');
+                    this._setText('RCV_HINT', this.t(
+                        'rcv.hint.receivingFile',
+                        'Receiving {0} from {1} ({2}%)',
+                        incomingTr.currentFile || this.t('common.file', 'file'),
+                        incomingTr.peerAlias || this.t('common.device', 'device'),
+                        incomingTr.percent || 0
+                    ));
                 } else if (rcvNotice) {
-                    ui.text('RCV_HINT', rcvNotice);
+                    this._setText('RCV_HINT', rcvNotice);
                 } else {
-                    ui.text('RCV_HINT', 'Open LocalSend on your phone or laptop on car Wi-Fi and choose ' + alias + '.');
+                    this._setText('RCV_HINT', this.t(
+                        'rcv.hint.discoverable',
+                        'Open LocalSend on your phone or laptop on car Wi-Fi and choose {0}.',
+                        alias
+                    ));
                 }
-                ui.cells('BTN_TOGGLE_RCV', 0, { Text1stRow: 'Stop Receiving', Text2ndRow: 'Go offline now' });
+                this._setCells('BTN_TOGGLE_RCV', {
+                    Text1stRow: this.t('rcv.btn.stop', 'Stop Receiving'),
+                    Text2ndRow: this.t('rcv.btn.subGoOffline', 'Go offline now')
+                });
             } else if (isDraining) {
-                ui.text('RCV_STATUS', 'Finishing transfer  -  Car name: ' + alias);
+                this._setText('RCV_STATUS', this.t('rcv.status.draining', 'Finishing transfer  -  Car name: {0}', alias));
                 if (incomingTr) {
-                    ui.text('RCV_HINT', 'Receiving ' + (incomingTr.currentFile || 'file') + ' from ' +
-                        (incomingTr.peerAlias || 'device') + ' (' + (incomingTr.percent || 0) + '%)');
+                    this._setText('RCV_HINT', this.t(
+                        'rcv.hint.receivingFile',
+                        'Receiving {0} from {1} ({2}%)',
+                        incomingTr.currentFile || this.t('common.file', 'file'),
+                        incomingTr.peerAlias || this.t('common.device', 'device'),
+                        incomingTr.percent || 0
+                    ));
                 } else {
-                    ui.text('RCV_HINT', 'Completing active file transfer...');
+                    this._setText('RCV_HINT', this.t('rcv.hint.draining', 'Completing active file transfer...'));
                 }
-                ui.cells('BTN_TOGGLE_RCV', 0, { Text1stRow: 'Stop Receiving', Text2ndRow: 'Cancel transfer and go offline' });
+                this._setCells('BTN_TOGGLE_RCV', {
+                    Text1stRow: this.t('rcv.btn.stop', 'Stop Receiving'),
+                    Text2ndRow: this.t('rcv.btn.subCancelOffline', 'Cancel transfer and go offline')
+                });
             } else {
-                ui.text('RCV_STATUS', (st.busy ? 'Busy' : 'Offline') + '  -  Car name: ' + alias);
+                this._setText('RCV_STATUS', st.busy
+                    ? this.t('rcv.status.busy', 'Busy  -  Car name: {0}', alias)
+                    : this.t('rcv.status.offline', 'Offline  -  Car name: {0}', alias));
                 if (rcvNotice) {
-                    ui.text('RCV_HINT', rcvNotice);
+                    this._setText('RCV_HINT', rcvNotice);
                 } else if (st.busy) {
-                    ui.text('RCV_HINT', 'Another app is currently transferring files. Wait for it to finish before receiving.');
+                    this._setText('RCV_HINT', this.t('rcv.hint.busy', 'Another app is currently transferring files. Wait for it to finish before receiving.'));
                 } else if (st.receiveOwner === 'other') {
-                    ui.text('RCV_HINT', 'Another app is waiting to receive files. Start receiving here to switch to MGU LocalSend.');
+                    this._setText('RCV_HINT', this.t('rcv.hint.otherOwner', 'Another app is waiting to receive files. Start receiving here to switch to MGU LocalSend.'));
                 } else {
-                    ui.text('RCV_HINT', 'Turn on receiving when ready to accept files. Turns off automatically after ' + timerStr + '.');
+                    this._setText('RCV_HINT', this.t('rcv.hint.offline', 'Turn on receiving when ready to accept files. Turns off automatically after {0}.', timerStr));
                 }
-                ui.cells('BTN_TOGGLE_RCV', 0, {
-                    Text1stRow: 'Start Receiving',
+                this._setCells('BTN_TOGGLE_RCV', {
+                    Text1stRow: this.t('rcv.btn.start', 'Start Receiving'),
                     Text2ndRow: st.busy
-                        ? 'Unavailable during another transfer'
+                        ? this.t('rcv.btn.subBusy', 'Unavailable during another transfer')
                         : (st.receiveOwner === 'other'
-                            ? 'Switch receiving here for ' + timerStr
-                            : 'Discoverable for ' + timerStr)
+                            ? this.t('rcv.btn.subSwitchHere', 'Switch receiving here for {0}', timerStr)
+                            : this.t('rcv.btn.subDiscoverableFor', 'Discoverable for {0}', timerStr))
                 });
             }
 
             ui.visible('BTN_OPEN_INCOMING', !!pend);
             if (pend) {
                 var fc = pend.totalFiles || 1;
-                ui.cells('BTN_OPEN_INCOMING', 0, {
-                    Text1stRow: 'Incoming Transfer from ' + (pend.senderAlias || 'Device'),
-                    Text2ndRow: fc + (fc === 1 ? ' file' : ' files') + ' (' + formatBytes(pend.totalBytes) + ') - Open'
+                var sizeText = formatBytes(pend.totalBytes);
+                this._setCells('BTN_OPEN_INCOMING', {
+                    Text1stRow: this.t('rcv.incoming.title', 'Incoming Transfer from {0}', pend.senderAlias || this.t('common.deviceCap', 'Device')),
+                    Text2ndRow: fc === 1
+                        ? this.t('rcv.incoming.subOne', '1 file ({0}) - Open', sizeText)
+                        : this.t('rcv.incoming.subMany', '{0} files ({1}) - Open', fc, sizeText)
                 });
             }
 
             ui.visible('BTN_CANCEL_RCV', !!incomingTr);
+            if (incomingTr) {
+                this._setText('BTN_CANCEL_RCV', this.t('btn.cancelTransfer', 'Cancel Transfer'));
+            }
         }
 
-        ui.cells('BTN_RECEIVED_FILES', 0, {
-            Text1stRow: 'Received Files',
+        this._setCells('BTN_RECEIVED_FILES', {
+            Text1stRow: this.t('rcv.files.title', 'Received Files'),
             Text2ndRow: inCount > 0
-                ? inCount + (inCount === 1 ? ' file' : ' files') + ' - ' + formatBytes(inBytes)
-                : 'No received files yet'
+                ? (inCount === 1
+                    ? this.t('rcv.files.subOne', '1 file - {0}', formatBytes(inBytes))
+                    : this.t('rcv.files.subMany', '{0} files - {1}', inCount, formatBytes(inBytes)))
+                : this.t('rcv.files.subEmpty', 'No received files yet')
         });
     },
 
@@ -283,17 +333,22 @@ module.exports = {
         if (!pend) return Promise.resolve();
         var files = pend.files || [];
         var names = files.slice(0, 2).map(function (f) { return f.fileName; }).join(', ');
-        if (files.length > 2) names += ' +' + (files.length - 2) + ' more';
+        if (files.length > 2) {
+            names += this.t('rcv.popup.moreFiles', ' +{0} more', files.length - 2);
+        }
         var count = pend.totalFiles || files.length || 1;
-        var body = (pend.senderAlias || 'A nearby device') + ' wants to send ' +
-            count + (count === 1 ? ' file' : ' files') + ' (' + formatBytes(pend.totalBytes) + ')' +
-            (names ? ': ' + names : '');
+        var sender = pend.senderAlias || this.t('common.nearbyDevice', 'A nearby device');
+        var suffix = names ? this.t('rcv.popup.fileListSuffix', ': {0}', names) : '';
+        var sizeStr = formatBytes(pend.totalBytes);
+        var body = count === 1
+            ? this.t('rcv.popup.bodyOne', '{0} wants to send 1 file ({1}){2}', sender, sizeStr, suffix)
+            : this.t('rcv.popup.bodyMany', '{0} wants to send {1} files ({2}){3}', sender, count, sizeStr, suffix);
         return Promise.all([
-            this.ui.text('POP_TITLE', 'Incoming Transfer'),
-            this.ui.text('POP_BODY', body),
-            this.ui.text('BTN_POP_ACCEPT_ONCE', 'Accept Once'),
-            this.ui.text('BTN_POP_ACCEPT_TRUST', 'Accept & Trust'),
-            this.ui.text('BTN_POP_DECLINE', 'Decline')
+            this._setText('POP_TITLE', this.t('rcv.popup.title', 'Incoming Transfer'), { force: true }),
+            this._setText('POP_BODY', body, { force: true }),
+            this._setText('BTN_POP_ACCEPT_ONCE', this.t('rcv.popup.acceptOnce', 'Accept Once'), { force: true }),
+            this._setText('BTN_POP_ACCEPT_TRUST', this.t('rcv.popup.acceptTrust', 'Accept & Trust'), { force: true }),
+            this._setText('BTN_POP_DECLINE', this.t('rcv.popup.decline', 'Decline'), { force: true })
         ]);
     }
 };

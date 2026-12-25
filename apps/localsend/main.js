@@ -3,7 +3,8 @@
  * main.js - LocalSend entry point for BMW iDrive 7 (MGU OAP).
  *
  * Strictly on-demand: startType is "manually" so zero process runs unless opened.
- * Subscribes to VehicleCondition as an early-stop trigger when the car powers down.
+ * Subscribes to VehicleCondition as an early-stop trigger when the car powers down,
+ * and to optional HMIContext/HMIContext2 for automatic iDrive display language matching.
  *
  * Strict Node 8.16.2 (ES2017): no optional chaining, no ??, no object spread.
  */
@@ -53,13 +54,14 @@ mgu.run({
             usbRoot: '/media',
             log: log,
             version: (ctx.spec && ctx.spec.version) || '',
-            setToolbarIcon: tbIcons.setIcon
+            setToolbarIcon: tbIcons.setIcon,
+            argv: process.argv
         });
 
         ctrl.init();
         client.start();
 
-        var vcSub = null;
+        var subs = [];
         var wasPowerOff = false;
         if (signals && typeof signals.watch === 'function') {
             signals.watch('de.bmw.infrastructure.VehicleCondition', '1', {
@@ -76,7 +78,23 @@ mgu.run({
                     }
                 }
             }, log).then(function (sub) {
-                vcSub = sub;
+                if (sub) subs.push(sub);
+            }).catch(function () {});
+
+            signals.watch('de.bmw.infotainment.hmi.hmicontext.HMIContext', 'HMI_CID', {
+                currentDisplayLanguage: function (v) {
+                    ctrl.onHmiDisplayLanguage(v, 'HMIContext');
+                }
+            }, log).then(function (sub) {
+                if (sub) subs.push(sub);
+            }).catch(function () {});
+
+            signals.watch('de.bmw.infotainment.hmi.hmicontext2.HMIContext2', '1', {
+                currentDisplayLanguage: function (v) {
+                    ctrl.onHmiDisplayLanguage(v, 'HMIContext2');
+                }
+            }, log).then(function (sub) {
+                if (sub) subs.push(sub);
             }).catch(function () {});
         }
 
@@ -88,7 +106,9 @@ mgu.run({
         return {
             stop: function () {
                 clearInterval(tick);
-                try { if (vcSub && typeof vcSub.stop === 'function') vcSub.stop(); } catch (e) {}
+                for (var i = 0; i < subs.length; i++) {
+                    try { if (subs[i] && typeof subs[i].stop === 'function') subs[i].stop(); } catch (e) {}
+                }
                 try { ctrl.onVehicleSleep(); } catch (e) {}
                 try { tbIcons.dispose(); } catch (e) {}
                 try { client.close(); } catch (e) {}

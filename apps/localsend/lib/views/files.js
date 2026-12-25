@@ -7,7 +7,6 @@
 var helpers = require('../ui_helpers');
 var PAGE_SIZE = helpers.PAGE_SIZE;
 var formatBytes = helpers.formatBytes;
-var friendlyError = helpers.friendlyError;
 
 module.exports = {
     openReceivedFiles: function (pickerMode) {
@@ -29,6 +28,7 @@ module.exports = {
                 path: item.path,
                 name: item.fileName,
                 size: item.size,
+                sourceType: 'received',
                 sourceLabel: 'Received Files'
             };
             this.inboxPickerMode = false;
@@ -52,7 +52,7 @@ module.exports = {
         this.files.clearReceived();
         this.refreshLocalStorage();
         this.inboxPage = 0;
-        if (this.sendSelection && this.sendSelection.sourceLabel === 'Received Files') {
+        if (this.sendSelection && (this.sendSelection.sourceType === 'received' || this.sendSelection.sourceLabel === 'Received Files')) {
             this.sendSelection = null;
         }
         this.renderReceivedFiles();
@@ -66,32 +66,35 @@ module.exports = {
         if (!item || this._usbCopyBusy) return Promise.resolve();
         this.refreshUsbDrives();
         if (!this.usbDrives.length) {
-            this.detailStatus = 'Insert a USB drive first to copy this file.';
+            this.detailStatus = this.errText('usb_not_found');
             this.renderFileDetails();
             return Promise.resolve();
         }
         var drive = this.usbDrives[0].name;
         this._usbCopyBusy = true;
-        this.detailStatus = 'Copying to ' + drive + '... 0%';
+        this.detailStatus = this.t('files.copying', 'Copying to {0}... {1}%', drive, 0);
         this.renderFileDetails();
         var lastPct = -1;
         return this.files.copyReceivedToUsb(item.fileName, drive, {
             onProgress: function (pct) {
                 if (pct !== lastPct && (pct === 100 || pct - lastPct >= 10 || lastPct < 0)) {
                     lastPct = pct;
-                    self.detailStatus = 'Copying to ' + drive + '... ' + pct + '%';
+                    self.detailStatus = self.t('files.copying', 'Copying to {0}... {1}%', drive, pct);
                     self.renderFileDetails();
                 }
             }
         }).then(function (res) {
             self._usbCopyBusy = false;
-            self.detailStatus = 'Saved to ' + res.displayPath;
-            self.showStatusPopup('Copied to USB Drive', 'Saved ' + res.fileName + ' to ' + drive + '/LocalSend');
+            self.detailStatus = self.t('files.savedTo', 'Saved to {0}', res.displayPath);
+            self.showStatusPopup(
+                self.t('files.popup.copiedTitle', 'Copied to USB Drive'),
+                self.t('files.popup.copiedBody', 'Saved {0} to {1}/LocalSend', res.fileName, drive)
+            );
             self.renderFileDetails();
         }).catch(function (err) {
             self._usbCopyBusy = false;
             self.log.warn('copyReceivedToUsb failed: ' + (err && err.message || err));
-            self.detailStatus = friendlyError(err);
+            self.detailStatus = self.errText(err);
             self.renderFileDetails();
         });
     },
@@ -103,6 +106,7 @@ module.exports = {
             path: item.path,
             name: item.fileName,
             size: item.size,
+            sourceType: 'received',
             sourceLabel: 'Received Files'
         };
         this.setSendNotice('');
@@ -127,7 +131,7 @@ module.exports = {
             this.renderReceivedFiles();
             this.renderMain();
         } catch (err) {
-            this.detailStatus = friendlyError(err);
+            this.detailStatus = this.errText(err);
             this.renderFileDetails();
         }
         return Promise.resolve();
@@ -187,6 +191,8 @@ module.exports = {
             path: entry.fullPath,
             name: entry.name,
             size: entry.size,
+            sourceType: 'usb',
+            sourceDrive: this.usbDrive,
             sourceLabel: 'USB (' + this.usbDrive + ')'
         };
         this.setSendNotice('');
@@ -201,33 +207,43 @@ module.exports = {
         var total = list.length;
         var start = this.inboxPage * PAGE_SIZE;
 
-        ui.text('RECEIVED_FILES_TITLE', this.inboxPickerMode ? 'Select Received File' : 'Received Files');
+        this._setText('RECEIVED_FILES_TITLE', this.inboxPickerMode
+            ? this.t('files.title.select', 'Select Received File')
+            : this.t('files.title.received', 'Received Files'));
         if (total === 0) {
-            ui.text('INBOX_HDR', 'No received files yet.');
+            this._setText('INBOX_HDR', this.t('files.hdr.empty', 'No received files yet.'));
         } else if (this.inboxPickerMode) {
-            ui.text('INBOX_HDR', total + (total === 1 ? ' file' : ' files') + '  -  Select a file to send');
+            this._setText('INBOX_HDR', total === 1
+                ? this.t('files.hdr.pickOne', '1 file  -  Select a file to send')
+                : this.t('files.hdr.pickMany', '{0} files  -  Select a file to send', total));
         } else {
-            ui.text('INBOX_HDR', total + (total === 1 ? ' file' : ' files') + '  -  Select a file for details');
+            this._setText('INBOX_HDR', total === 1
+                ? this.t('files.hdr.viewOne', '1 file  -  Select a file for details')
+                : this.t('files.hdr.viewMany', '{0} files  -  Select a file for details', total));
         }
 
         for (var i = 0; i < PAGE_SIZE; i++) {
             var item = list[start + i];
             ui.visible('INBOX_SLOT_' + i, !!item);
             if (item) {
-                var from = item.senderAlias ? 'From ' + item.senderAlias : 'Received file';
-                ui.cells('INBOX_SLOT_' + i, 0, {
+                var from = item.senderAlias
+                    ? this.t('files.fromSender', 'From {0}', item.senderAlias)
+                    : this.t('files.receivedFile', 'Received file');
+                this._setCells('INBOX_SLOT_' + i, {
                     Text1stRow: item.fileName,
                     Text2ndRow: formatBytes(item.size) + '  -  ' + from
                 });
             }
         }
         ui.visible('INBOX_PREV', this.inboxPage > 0);
+        if (this.inboxPage > 0) this._setText('INBOX_PREV', this.t('btn.prevPage', 'Previous Page'));
         ui.visible('INBOX_NEXT', start + PAGE_SIZE < total);
+        if (start + PAGE_SIZE < total) this._setText('INBOX_NEXT', this.t('btn.nextPage', 'Next Page'));
         ui.visible('BTN_CLEAR_INBOX', !this.inboxPickerMode && total > 0);
         if (!this.inboxPickerMode && total > 0) {
-            ui.text('BTN_CLEAR_INBOX', this.isConfirmArmed('clear_inbox')
-                ? 'Confirm Clear All Received Files'
-                : 'Clear All Received Files');
+            this._setText('BTN_CLEAR_INBOX', this.isConfirmArmed('clear_inbox')
+                ? this.t('files.btn.confirmClearAll', 'Confirm Clear All Received Files')
+                : this.t('files.btn.clearAll', 'Clear All Received Files'));
         }
     },
 
@@ -236,28 +252,35 @@ module.exports = {
         var item = this.selectedInboxItem;
         if (!item) return;
 
-        var from = item.senderAlias ? 'From ' + item.senderAlias : 'Received over car Wi-Fi';
-        ui.text('DET_NAME', item.fileName);
-        ui.text('DET_META', formatBytes(item.size) + '  -  ' + from + '\nSaved in Received Files');
+        this._setText('FILE_DETAILS_TITLE', this.t('files.details.title', 'File Details'));
+        var from = item.senderAlias
+            ? this.t('files.fromSender', 'From {0}', item.senderAlias)
+            : this.t('files.details.fromWifi', 'Received over car Wi-Fi');
+        this._setText('DET_NAME', item.fileName);
+        this._setText('DET_META', this.t('files.details.meta', '{0}  -  {1}\nSaved in Received Files', formatBytes(item.size), from));
 
         ui.visible('DET_STATUS', !!this.detailStatus);
-        if (this.detailStatus) ui.text('DET_STATUS', this.detailStatus);
+        if (this.detailStatus) this._setText('DET_STATUS', this.detailStatus);
 
         var drives = this.usbDrives || [];
-        ui.cells('BTN_DET_USB', 0, {
-            Text1stRow: 'Copy to USB Drive',
+        this._setCells('BTN_DET_USB', {
+            Text1stRow: this.t('files.details.copyTitle', 'Copy to USB Drive'),
             Text2ndRow: drives.length > 0
-                ? 'Save to ' + drives[0].name + '/LocalSend'
-                : 'Insert a USB drive first'
+                ? this.t('files.details.copySub', 'Save to {0}/LocalSend', drives[0].name)
+                : this.t('files.details.copyNoUsb', 'Insert a USB drive first')
         });
-        ui.cells('BTN_DET_SEND', 0, {
-            Text1stRow: 'Send to Device',
-            Text2ndRow: 'Select this file and choose a nearby device'
+        this._setCells('BTN_DET_SEND', {
+            Text1stRow: this.t('files.details.sendTitle', 'Send to Device'),
+            Text2ndRow: this.t('files.details.sendSub', 'Select this file and choose a nearby device')
         });
         var armed = this.isConfirmArmed('delete_file_' + item.fileName);
-        ui.cells('BTN_DET_DELETE', 0, {
-            Text1stRow: armed ? 'Confirm Delete File' : 'Delete File',
-            Text2ndRow: armed ? 'Press again to permanently remove' : 'Press twice to remove from car'
+        this._setCells('BTN_DET_DELETE', {
+            Text1stRow: armed
+                ? this.t('files.details.deleteConfirm', 'Confirm Delete File')
+                : this.t('files.details.deleteTitle', 'Delete File'),
+            Text2ndRow: armed
+                ? this.t('files.details.deleteConfirmSub', 'Press again to permanently remove')
+                : this.t('files.details.deleteSub', 'Press twice to remove from car')
         });
     },
 
@@ -265,40 +288,50 @@ module.exports = {
         var ui = this.ui;
         var start = this.usbPage * PAGE_SIZE;
 
+        this._setText('PICK_USB_FILES_TITLE', this.t('usb.title', 'Select USB File'));
+
         if (!this.usbDrive) {
             var drives = this.usbDrives || [];
-            ui.text('PUSB_HDR', drives.length > 0 ? 'Choose a USB Drive' : 'No USB drive detected. Insert a USB drive and reopen.');
+            this._setText('PUSB_HDR', drives.length > 0
+                ? this.t('usb.hdr.choose', 'Choose a USB Drive')
+                : this.t('usb.hdr.none', 'No USB drive detected. Insert a USB drive and reopen.'));
             ui.visible('PUSB_UP', false);
             for (var d = 0; d < PAGE_SIZE; d++) {
                 var drv = drives[start + d];
                 ui.visible('PUSB_SLOT_' + d, !!drv);
                 if (drv) {
-                    ui.cells('PUSB_SLOT_' + d, 0, {
+                    this._setCells('PUSB_SLOT_' + d, {
                         Text1stRow: drv.name,
-                        Text2ndRow: 'Browse files on USB drive'
+                        Text2ndRow: this.t('usb.driveSub', 'Browse files on USB drive')
                     });
                 }
             }
             ui.visible('PUSB_PREV', this.usbPage > 0);
+            if (this.usbPage > 0) this._setText('PUSB_PREV', this.t('btn.prevPage', 'Previous Page'));
             ui.visible('PUSB_NEXT', start + PAGE_SIZE < drives.length);
+            if (start + PAGE_SIZE < drives.length) this._setText('PUSB_NEXT', this.t('btn.nextPage', 'Next Page'));
             return;
         }
 
         var entries = this.usbEntries || [];
         var loc = this.usbRelPath ? (this.usbDrive + '/' + this.usbRelPath) : this.usbDrive;
-        ui.text('PUSB_HDR', entries.length > 0 ? loc : (loc + '  -  Empty folder'));
-        ui.visible('PUSB_UP', !!(this.usbRelPath || this.usbDrives.length > 1));
+        this._setText('PUSB_HDR', entries.length > 0 ? loc : this.t('usb.hdr.empty', '{0}  -  Empty folder', loc));
+        var showUp = !!(this.usbRelPath || this.usbDrives.length > 1);
+        ui.visible('PUSB_UP', showUp);
+        if (showUp) this._setText('PUSB_UP', this.t('btn.usbUp', 'Up One Folder'));
         for (var i = 0; i < PAGE_SIZE; i++) {
             var ent = entries[start + i];
             ui.visible('PUSB_SLOT_' + i, !!ent);
             if (ent) {
-                ui.cells('PUSB_SLOT_' + i, 0, {
-                    Text1stRow: ent.isDir ? '[Folder] ' + ent.name : ent.name,
-                    Text2ndRow: ent.isDir ? 'Open folder' : formatBytes(ent.size)
+                this._setCells('PUSB_SLOT_' + i, {
+                    Text1stRow: ent.isDir ? this.t('usb.folderPrefix', '[Folder] {0}', ent.name) : ent.name,
+                    Text2ndRow: ent.isDir ? this.t('usb.openFolder', 'Open folder') : formatBytes(ent.size)
                 });
             }
         }
         ui.visible('PUSB_PREV', this.usbPage > 0);
+        if (this.usbPage > 0) this._setText('PUSB_PREV', this.t('btn.prevPage', 'Previous Page'));
         ui.visible('PUSB_NEXT', start + PAGE_SIZE < entries.length);
+        if (start + PAGE_SIZE < entries.length) this._setText('PUSB_NEXT', this.t('btn.nextPage', 'Next Page'));
     }
 };

@@ -1,7 +1,7 @@
 {
   "id": "localsend",
   "title": "MGU LocalSend",
-  "description": "Unofficial LocalSend-compatible two-way wireless file sharing between your phone or laptop and BMW iDrive over car Wi-Fi (English UI)",
+  "description": "Unofficial LocalSend-compatible two-way wireless file sharing between your phone or laptop and BMW iDrive over car Wi-Fi",
   "version": "0.3.1",
   "startType": "manually",
   "license": "MIT",
@@ -28,6 +28,16 @@
     "de.bmw.infrastructure.VehicleCondition": {
       "_optional": "Stop active sharing immediately when the car turns off",
       "VehicleCondition": "s"
+    },
+    "de.bmw.infotainment.hmi.hmicontext.HMIContext": {
+      "_optional": "Automatically match the BMW iDrive display language",
+      "_instances": "HMI_CID",
+      "currentDisplayLanguage": "rs"
+    },
+    "de.bmw.infotainment.hmi.hmicontext2.HMIContext2": {
+      "_optional": "Fallback BMW iDrive display language interface",
+      "_instances": "1",
+      "currentDisplayLanguage": "rs"
     }
   },
   "screens": [
@@ -68,6 +78,7 @@
         ["tworow", "SET_AUTO_ACCEPT", "Auto-Accept Trusted Devices", {"2": 0}],
         ["tworow", "SET_TRUSTED", "Trusted Devices", {"2": 0}],
         ["tworow", "SET_STORAGE", "Received Files Storage", {"2": 0}],
+        ["tworow", "SET_LANGUAGE", "Language", {"2": 0}],
         ["tworow", "SET_DIAG", "Session Diagnostics", {"2": 0}],
         ["tworow", "SET_ABOUT", "About", {"2": 0}]
       ]

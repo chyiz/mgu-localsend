@@ -12,9 +12,12 @@
  * Per-view action handlers and renderers live in ./lib/views/{receive,send,files,settings,diagnostics}.js.
  * Strict Node 8.16.2 compatibility: no optional chaining, no ??, no object spread.
  */
+var fs = require('fs');
+var path = require('path');
 var LocalFileStore = require('./local_files').LocalFileStore;
 var meetsMinVersion = require('./mgu_localsend_client').meetsMinVersion;
 var helpers = require('./lib/ui_helpers');
+var i18n = require('./i18n');
 
 var receiveView = require('./lib/views/receive');
 var sendView = require('./lib/views/send');
@@ -41,6 +44,24 @@ var APP_SCREENS = [
     'STATUS_POPUP'
 ];
 
+var TOOLBAR_ITEMS = ['TB_RECEIVE', 'TB_SEND', 'TB_SETTINGS'];
+
+var STATIC_BUTTON_EN_LABELS = {
+    BTN_CANCEL_RCV: 'Cancel Transfer',
+    BTN_SND_CANCEL: 'Cancel Transfer',
+    BTN_SND_REFRESH: 'Refresh Nearby Devices',
+    INBOX_PREV: 'Previous Page',
+    INBOX_NEXT: 'Next Page',
+    PUSB_UP: 'Up One Folder',
+    PUSB_PREV: 'Previous Page',
+    PUSB_NEXT: 'Next Page',
+    FILE_DETAILS_TITLE: 'File Details',
+    PICK_USB_FILES_TITLE: 'Select USB File',
+    TRUSTED_DEVICES_TITLE: 'Trusted Devices',
+    DIAGNOSTICS_TITLE: 'Session Diagnostics',
+    ABOUT_TITLE: 'About'
+};
+
 function LocalSendUIController(opts) {
     opts = opts || {};
     this.ui = opts.ui;
@@ -49,6 +70,17 @@ function LocalSendUIController(opts) {
     this.dataDir = opts.dataDir || '';
     this.tmpDir = opts.tmpDir || '/tmp';
     this.autoOffSecFallback = 300;
+    this.languageFallback = 'auto';
+    this._langBySource = {
+        hmicontext: null,
+        hmicontext2: null,
+        cli: i18n.parseCliLanguage(opts.argv)
+    };
+    this._lastBundleLang = null;
+    this._cachedSidBase = opts.baseSidStrings || null;
+    this._sidBaseChecked = !!opts.baseSidStrings;
+    this._textCache = Object.create(null);
+
     this.files = opts.fileStore || new LocalFileStore({
         dataDir: opts.dataDir,
         usbRoot: opts.usbRoot || '/media'
@@ -87,7 +119,7 @@ function LocalSendUIController(opts) {
     this.popupOpen = false;
     this.statusPopupTimer = null;
 
-    // Send selection: { path, name, size, sourceLabel }
+    // Send selection: { path, name, size, sourceLabel, sourceType?, sourceDrive?, isTempLog? }
     this.sendSelection = null;
 
     // Local received files & USB browsing state
@@ -121,6 +153,216 @@ LocalSendUIController.prototype.setAutoOffSec = function (sec) {
     if (this.settings && typeof this.settings.set === 'function') {
         this.settings.set('autoOffSec', val);
     }
+};
+
+LocalSendUIController.prototype.getLanguageSetting = function () {
+    var raw = this.settings && typeof this.settings.get === 'function'
+        ? this.settings.get('language')
+        : this.languageFallback;
+    if (raw === undefined || raw === null || raw === '') raw = this.languageFallback;
+    return i18n.normalizeLanguageSetting(raw);
+};
+
+LocalSendUIController.prototype.setLanguageSetting = function (val) {
+    var norm = i18n.normalizeLanguageSetting(val);
+    this.languageFallback = norm;
+    if (this.settings && typeof this.settings.set === 'function') {
+        this.settings.set('language', norm);
+    }
+};
+
+LocalSendUIController.prototype.getDetectedLanguage = function () {
+    return i18n.selectDetectedLanguage(this._langBySource);
+};
+
+LocalSendUIController.prototype.activeLang = function () {
+    return i18n.resolveLanguage(
+        this.getLanguageSetting(),
+        this.getDetectedLanguage(),
+        this._langBySource.cli
+    );
+};
+
+LocalSendUIController.prototype.t = function (key, fallbackText) {
+    var args = Array.prototype.slice.call(arguments, 2);
+    var callArgs = [this.activeLang(), key, fallbackText].concat(args);
+    return i18n.tr.apply(null, callArgs);
+};
+
+LocalSendUIController.prototype.errText = function (err) {
+    return helpers.friendlyError(err, this.activeLang());
+};
+
+LocalSendUIController.prototype.onHmiDisplayLanguage = function (rawVal, sourceName) {
+    var parsed = i18n.parseHmiLanguage(rawVal);
+    if (!parsed) return Promise.resolve();
+    var slot = sourceName === 'HMIContext2' ? 'hmicontext2' : 'hmicontext';
+    this._langBySource[slot] = Object.assign({ source: sourceName || 'HMIContext' }, parsed);
+    var nextLang = this.activeLang();
+    if (nextLang !== this._lastBundleLang) {
+        this.log.info('iDrive language changed (' + (sourceName || 'HMIContext') + ': ' + parsed.enumName + ') -> ' + nextLang);
+        return this.applyRhmiLanguage(nextLang);
+    }
+    return Promise.resolve();
+};
+
+LocalSendUIController.prototype.loadBaseSidStrings = function () {
+    if (this._sidBaseChecked) return this._cachedSidBase;
+    this._sidBaseChecked = true;
+    var candidates = [
+        path.join(__dirname, '..', 'rhmiData', 'variantGroups', 'Common', 'texts', 'en_GB.json'),
+        path.join(__dirname, '..', '..', 'rhmiData', 'strings', 'en_GB.json')
+    ];
+    if (this.dataDir) {
+        candidates.push(path.join(this.dataDir, '..', 'rhmiData', 'strings', 'en_GB.json'));
+    }
+    for (var i = 0; i < candidates.length; i++) {
+        try {
+            if (fs.existsSync(candidates[i])) {
+                this._cachedSidBase = JSON.parse(fs.readFileSync(candidates[i], 'utf8'));
+                return this._cachedSidBase;
+            }
+        } catch (e) { /* try next */ }
+    }
+    return null;
+};
+
+LocalSendUIController.prototype._findStringBundle = function () {
+    var ui = this.ui;
+    if (!ui) return null;
+    if (ui.rhmi && typeof ui.rhmi.getStringBundle === 'function') {
+        try {
+            var rb = ui.rhmi.getStringBundle();
+            if (rb && typeof rb.setStrings === 'function') return rb;
+        } catch (e) {}
+    }
+    if (typeof ui.comp !== 'function') return null;
+    var probeIds = ['MAIN', 'MAIN_TOOLBAR', 'TB_RECEIVE', 'RCV_HDR', 'SET_HDR', 'RECEIVED_FILES', 'INCOMING_POPUP', 'STATUS_POPUP'];
+    for (var i = 0; i < probeIds.length; i++) {
+        var c = ui.comp(probeIds[i]);
+        if (c && typeof c.getStringBundle === 'function') {
+            try {
+                var b = c.getStringBundle();
+                if (b && typeof b.setStrings === 'function') return b;
+            } catch (e) {}
+        }
+    }
+    return null;
+};
+
+LocalSendUIController.prototype._refreshStaticControls = function (targetLang, bundlePatched) {
+    var ui = this.ui;
+    var tasks = [];
+
+    if (bundlePatched && ui && typeof ui.comp === 'function') {
+        for (var t = 0; t < TOOLBAR_ITEMS.length; t++) {
+            var tbComp = ui.comp(TOOLBAR_ITEMS[t]);
+            if (tbComp && typeof tbComp.setValue === 'function') {
+                var tbDesc = tbComp._uiDescription && tbComp._uiDescription.cells && tbComp._uiDescription.cells.ToolbarText;
+                if (tbDesc && tbDesc.type === 'StringId' && tbDesc.value) {
+                    tasks.push(Promise.resolve().then((function (c, sid) {
+                        return function () { return c.setValue('ToolbarText', sid, 'StringId'); };
+                    })(tbComp, tbDesc.value)).catch(function () {}));
+                }
+            }
+        }
+    }
+
+    var btnKeys = Object.keys(STATIC_BUTTON_EN_LABELS);
+    for (var i = 0; i < btnKeys.length; i++) {
+        var bk = btnKeys[i];
+        if (!ui || (typeof ui.comp === 'function' && !ui.comp(bk))) continue;
+        tasks.push(this._setText(bk, i18n.trRhmi(targetLang, STATIC_BUTTON_EN_LABELS[bk]), { force: true }));
+    }
+
+    return Promise.all(tasks);
+};
+
+LocalSendUIController.prototype.applyRhmiLanguage = function (lang, force) {
+    var self = this;
+    var targetLang = i18n.normalizeActiveLang(lang);
+    if (!force && this._lastBundleLang === targetLang) {
+        return Promise.resolve(false);
+    }
+    this._lastBundleLang = targetLang;
+    this._textCache = Object.create(null);
+
+    var bundle = this._findStringBundle();
+    var baseSids = bundle ? this.loadBaseSidStrings() : null;
+
+    if (bundle && baseSids) {
+        var patch = {};
+        var keys = Object.keys(baseSids);
+        for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            if (k.indexOf('SID_CN_DYNAMIC_') === 0) continue;
+            var val = baseSids[k];
+            if (!val) continue;
+            patch[k] = targetLang !== 'en' ? i18n.trRhmi(targetLang, val) : val;
+        }
+        return Promise.resolve().then(function () {
+            return bundle.setStrings(patch);
+        }).then(function () {
+            return true;
+        }, function () {
+            return false;
+        }).then(function (ok) {
+            return self._refreshStaticControls(targetLang, ok).then(function () {
+                self.render();
+                return ok;
+            });
+        });
+    }
+
+    this._refreshStaticControls(targetLang, false);
+    this.render();
+    return Promise.resolve(false);
+};
+
+LocalSendUIController.prototype._setText = function (name, text, opts) {
+    var str = String(text == null ? '' : text);
+    var force = !!(opts && opts.force);
+    var cacheKey = name + '\x00Text';
+    if (!force && this._textCache[cacheKey] === str) {
+        return Promise.resolve();
+    }
+    this._textCache[cacheKey] = str;
+    var ui = this.ui;
+    if (ui && ui._hmiText && typeof ui.comp === 'function') {
+        var comp = ui.comp(name);
+        if (!comp) return Promise.resolve();
+        var p = ui._hmiText.set(comp, name, 0, 'Text', str, { reuseStaticSid: true });
+        return typeof ui._try === 'function' ? ui._try('text ' + name, p) : Promise.resolve(p);
+    }
+    return ui.text(name, str);
+};
+
+LocalSendUIController.prototype._setCells = function (name, obj, opts) {
+    var force = !!(opts && opts.force);
+    var keys = Object.keys(obj);
+    var changed = null;
+    for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        var str = String(obj[k] == null ? '' : obj[k]);
+        var cacheKey = name + '\x00' + k;
+        if (force || this._textCache[cacheKey] !== str) {
+            this._textCache[cacheKey] = str;
+            if (!changed) changed = {};
+            changed[k] = str;
+        }
+    }
+    if (!changed) return Promise.resolve();
+    var ui = this.ui;
+    if (ui && ui._hmiText && typeof ui.comp === 'function') {
+        var comp = ui.comp(name);
+        if (!comp) return Promise.resolve();
+        var cKeys = Object.keys(changed);
+        return Promise.all(cKeys.map(function (ck) {
+            var p = ui._hmiText.set(comp, name, 0, ck, changed[ck], { reuseStaticSid: true });
+            return typeof ui._try === 'function' ? ui._try('cell ' + name + '.' + ck, p) : Promise.resolve(p);
+        }));
+    }
+    return ui.cells(name, 0, changed);
 };
 
 LocalSendUIController.prototype.refreshLocalStorage = function () {
@@ -180,7 +422,9 @@ LocalSendUIController.prototype.init = function () {
     var ui = this.ui;
 
     this._sweepStaleDiagLogs();
-    this.log.info('localsend started' + (this.appVersion ? (' v' + this.appVersion) : '') + ' dataDir=' + (this.dataDir || '(none)'));
+    this.log.info('localsend started' + (this.appVersion ? (' v' + this.appVersion) : '') +
+        ' dataDir=' + (this.dataDir || '(none)') +
+        ' lang=' + this.activeLang() + ' (' + this.getLanguageSetting() + ')');
     this.refreshLocalStorage();
     this.refreshUsbDrives();
 
@@ -225,6 +469,7 @@ LocalSendUIController.prototype.init = function () {
     ui.onClick('SET_AUTO_ACCEPT', function () { return self.onToggleAutoAccept(); });
     ui.onClick('SET_TRUSTED', function () { return self.openTrustedDevices(); });
     ui.onClick('SET_STORAGE', function () { return self.onClearAllStorage(); });
+    ui.onClick('SET_LANGUAGE', function () { return self.onCycleLanguage(); });
     ui.onClick('SET_DIAG', function () { return self.openDiagnostics(); });
     ui.onClick('SET_ABOUT', function () { return self.openAbout(); });
 
@@ -358,15 +603,15 @@ LocalSendUIController.prototype.init = function () {
             self.ui.close('INCOMING_POPUP');
         }
         if (ev && ev.reason === 'preempted') {
-            self.setReceiveNotice('Receiving switched to another app.');
+            self.setReceiveNotice(self.t('rcv.notice.preempted', 'Receiving switched to another app.'));
         } else {
-            self.setReceiveNotice('Receiving session ended.');
+            self.setReceiveNotice(self.t('rcv.notice.ended', 'Receiving session ended.'));
         }
         self.render();
     });
 
     this.syncToolbarSelection();
-    this.render();
+    this.applyRhmiLanguage(this.activeLang(), true);
 };
 
 LocalSendUIController.prototype.onAppBackgrounded = function () {
@@ -455,9 +700,9 @@ LocalSendUIController.prototype.showStatusPopup = function (title, msg) {
         this.statusPopupTimer = null;
     }
     return Promise.all([
-        this.ui.text('ST_POP_TITLE', title || 'Transfer Complete'),
-        this.ui.text('ST_POP_BODY', msg),
-        this.ui.text('BTN_ST_POP_OK', 'OK')
+        this._setText('ST_POP_TITLE', title || this.t('popup.transferComplete', 'Transfer Complete'), { force: true }),
+        this._setText('ST_POP_BODY', msg, { force: true }),
+        this._setText('BTN_ST_POP_OK', this.t('popup.ok', 'OK'), { force: true })
     ]).then(function () {
         return self.ui.open('STATUS_POPUP');
     }).then(function () {
@@ -534,8 +779,10 @@ LocalSendUIController.prototype.render = function () {
 
 LocalSendUIController.prototype.renderMain = function () {
     var tab = this.activeTab;
-    var titleSuffix = tab === 'send' ? 'Send' : (tab === 'settings' ? 'Settings' : 'Receive');
-    this.ui.text('MAIN_TITLE', 'MGU LocalSend - ' + titleSuffix);
+    var titleSuffix = tab === 'send'
+        ? this.t('tab.send', 'Send')
+        : (tab === 'settings' ? this.t('tab.settings', 'Settings') : this.t('tab.receive', 'Receive'));
+    this._setText('MAIN_TITLE', this.t('main.title', 'MGU LocalSend - {0}', titleSuffix));
 
     this.renderReceivePane(tab === 'receive');
     this.renderSendPane(tab === 'send');
